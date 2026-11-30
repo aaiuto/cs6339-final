@@ -1,0 +1,1043 @@
+"""Tests for the Academic Research Assistant modules.
+
+Offline tests (fast, no network/credentials) cover ID parsing, PDF chunking,
+the hybrid vector store, and tool formatting. Live tests are marked ``live``
+and require network access plus a GOOGLE_API_KEY for the end-to-end agent
+test; run them explicitly:
+
+    pytest final/test_agent.py -m "not live"     # offline only
+    pytest final/test_agent.py                   # everything
+    pytest final/test_agent.py -m live           # live only
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from datetime import date
+
+import pytest
+
+from agent import (
+    AGENT_RECURSION_LIMIT,
+    CITATION_MISSING_CAP,
+    MAX_DETAIL_PAPERS,
+    MIN_METRIC_SCORE,
+    MAX_DETAIL_TOOL_CALLS,
+    SYSTEM_PROMPT,
+    JudgeScores,
+    _parse_judge_json,
+    _parse_judge_with_retry,
+    answer_query,
+    create_research_agent,
+    judge_response,
+    fix_comma_citations,
+    message_text,
+    revise_answer,
+)
+from arxiv_api import ArxivClient, ArxivPaper, SearchStats, normalize_arxiv_id
+from pdf_extract import chunk_text, extract_text
+from tools import RECENT_YEARS_WINDOW, ResearchTools, build_tools
+from vector_store import RetrievedChunk, PaperVectorStore, format_chunks, tokenize
+
+
+# ---------------------------------------------------------------------------
+# arXiv API client (offline parts)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("1706.03762", "1706.03762"),
+        ("arXiv:1706.03762", "1706.03762"),
+        ("1706.03762v2", "1706.03762"),
+        ("abs/1706.03762", "1706.03762"),
+        ("https://arxiv.org/abs/1706.03762v1", "1706.03762"),
+        ("https://arxiv.org/pdf/cs/0303103.pdf", "cs/0303103"),
+    ],
+)
+def test_normalize_arxiv_id(raw, expected):
+    assert normalize_arxiv_id(raw) == expected
+
+
+def test_normalize_arxiv_id_rejects_garbage():
+    with pytest.raises(ValueError):
+        normalize_arxiv_id("   ")
+
+
+def _paper_entry(arxiv_id: str, published: str, title: str = "Test paper") -> dict:
+    return {
+        "arxiv_id": arxiv_id,
+        "title": title,
+        "abstract": "An abstract.",
+        "authors": ["A. Author"],
+        "published": published,
+        "updated": published,
+        "categories": ["cs.LG"],
+        "pdf_url": f"https://arxiv.org/pdf/{arxiv_id}",
+    }
+
+
+def test_build_search_query_ands_individual_terms():
+    client = ArxivClient(min_interval=0.0)
+    assert client._build_search_query("XGBoost weighted quantile sketch") == (
+        "all:XGBoost AND all:weighted AND all:quantile AND all:sketch"
+    )
+    assert 'all:"' not in client._build_search_query("graph neural networks")
+    assert client._build_search_query(
+        "what are the most important papers on graph neural networks"
+    ) == "all:graph AND all:neural AND all:networks"
+    assert client._build_search_query("x", ["cs.AI", "cs.LG"]) == (
+        "all:x AND (cat:cs.AI OR cat:cs.LG)"
+    )
+    with pytest.raises(ValueError):
+        client._build_search_query("?!")
+
+
+def test_search_reports_raw_count_and_falls_back_to_older(monkeypatch, tmp_path):
+    client = ArxivClient(cache_dir=tmp_path, min_interval=0.0)
+    entries = [_paper_entry("1602.04938", "2016-02-15T00:00:00Z", "XGBoost")]
+    monkeypatch.setattr(client, "_cached_or_fetch", lambda params: entries)
+
+    papers = client.search("XGBoost", max_results=3, since="2021-01-01", fallback_to_older=True)
+
+    assert papers and papers[0].arxiv_id == "1602.04938"
+    assert client.last_search_stats.raw_count == 1
+    assert client.last_search_stats.used_fallback
+
+    client.search("XGBoost", max_results=3, since="2021-01-01")
+    assert client.last_search_stats.raw_count == 1
+    assert not client.last_search_stats.used_fallback
+
+
+def test_search_without_raw_matches_has_empty_stats(monkeypatch, tmp_path):
+    client = ArxivClient(cache_dir=tmp_path, min_interval=0.0)
+    monkeypatch.setattr(client, "_cached_or_fetch", lambda params: [])
+
+    assert client.search("nonexistent phrase", since="2021-01-01", fallback_to_older=True) == []
+    assert client.last_search_stats.raw_count == 0
+    assert not client.last_search_stats.used_fallback
+
+
+def test_arxiv_paper_citation_and_year():
+    paper = ArxivPaper(
+        arxiv_id="1706.03762",
+        title="Attention Is All You Need",
+        abstract="We propose the Transformer.",
+        authors=("Ashish Vaswani", "Noam Shazeer", "Niki Parmar"),
+        published="2017-06-12T17:47:14Z",
+        updated="2017-06-12T17:47:14Z",
+        categories=("cs.CL", "cs.LG"),
+        pdf_url="https://arxiv.org/pdf/1706.03762",
+    )
+    assert paper.year == 2017
+    assert "et al." in paper.citation()
+    assert "Attention Is All You Need" in paper.citation()
+
+
+@pytest.mark.live
+def test_arxiv_search_live():
+    papers = ArxivClient(min_interval=0.0).search(
+        "retrieval augmented generation", max_results=3, since="2021-01-01"
+    )
+    assert papers, "live arXiv search should return results"
+    for paper in papers:
+        assert paper.title
+        assert paper.abstract
+        assert int(paper.published[:4]) >= 2021
+
+
+@pytest.mark.live
+def test_arxiv_get_paper_and_pdf_live():
+    client = ArxivClient(min_interval=0.0)
+    paper = client.get_paper("1706.03762")
+    assert paper.arxiv_id == "1706.03762"
+    assert "Attention Is All You Need" in paper.title
+    assert paper.pdf_url.startswith("https://arxiv.org/pdf/")
+
+
+# ---------------------------------------------------------------------------
+# PDF extraction and chunking
+# ---------------------------------------------------------------------------
+
+
+def test_chunk_text_uses_headings_and_windows(tmp_path):
+    long_method = ("Detailed method description sentence. " * 60).strip()
+    text = (
+        "Abstract\n"
+        "This is the abstract of a test paper.\n"
+        "3 Method\n"
+        f"{long_method}\n"
+        "4 Experiments\n"
+        "We evaluated on three benchmarks and won.\n"
+    )
+    chunks = chunk_text(text, max_chars=400, overlap=50)
+    sections = [chunk.section for chunk in chunks]
+    assert "Abstract" in sections
+    assert "3 Method" in sections
+    # The long method body must be split into multiple chunks.
+    method_chunks = [c for c in chunks if c.section == "3 Method"]
+    assert len(method_chunks) >= 2
+    # All original content is represented somewhere.
+    assert "evaluated on three benchmarks" in " ".join(c.text for c in chunks)
+
+
+def test_chunk_text_empty_input():
+    assert chunk_text("   \n  ") == []
+
+
+def test_extract_text_missing_file(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        extract_text(tmp_path / "nope.pdf")
+
+
+@pytest.mark.live
+def test_extract_text_on_downloaded_pdf():
+    client = ArxivClient(min_interval=0.0)
+    path = client.download_pdf("1706.03762")
+    text = extract_text(path)
+    assert "transformer" in text.casefold()
+    chunks = chunk_text(text)
+    assert len(chunks) >= 5
+
+
+# ---------------------------------------------------------------------------
+# Vector store
+# ---------------------------------------------------------------------------
+
+
+def _synthetic_paper(index: int, topic: str) -> ArxivPaper:
+    return ArxivPaper(
+        arxiv_id=f"9999.{index:04d}",
+        title=f"A paper about {topic}",
+        # Keep the abstract short and free of search-query stopwords like "for"
+        # so BM25 matches come only from the body text added in each test.
+        abstract=f"This paper studies {topic}.",
+        authors=("Ada Lovelace", "Alan Turing"),
+        published=f"202{index}-01-01T00:00:00Z",
+        updated=f"202{index}-01-01T00:00:00Z",
+        categories=("cs.LG",),
+        pdf_url=f"https://arxiv.org/pdf/9999.{index:04d}",
+    )
+
+
+def test_tokenize_is_case_and_punctuation_insensitive():
+    assert tokenize("Attention-Is ALL you NEED 2.0!") == [
+        "attention",
+        "is",
+        "all",
+        "you",
+        "need",
+        "2",
+        "0",
+    ]
+
+
+def test_vector_store_add_and_hybrid_search(tmp_path):
+    store = PaperVectorStore(persist_dir=tmp_path / "chroma")
+    rl = _synthetic_paper(1, "reinforcement learning for robot locomotion")
+    nlp = _synthetic_paper(2, "transformer attention and machine translation")
+    filler = _synthetic_paper(3, "protein folding simulation")
+    # Three documents: with only two, BM25 idf degenerates to zero for any
+    # term appearing in a single document, which would make keyword fusion a no-op.
+    store.add_paper(rl, rl.abstract + " " + "robot policy gradient locomotion control " * 30)
+    store.add_paper(nlp, nlp.abstract + " " + "self attention encoder decoder translation " * 30)
+    store.add_paper(filler, filler.abstract + " " + "molecular dynamics folding energy landscape " * 30)
+    assert store.chunk_count == 3
+    assert store.has_paper("9999.0001")
+
+    results = store.search("policy gradients for robot control", k=2)
+    assert results, "search should return something"
+    assert results[0].arxiv_id == "9999.0001", (
+        f"RL paper should rank first, got {results[0].arxiv_id}"
+    )
+
+    results = store.search("self-attention encoder decoder translation", k=2)
+    assert results[0].arxiv_id == "9999.0002"
+
+    # Persisted store reloads from disk.
+    reloaded = PaperVectorStore(persist_dir=tmp_path / "chroma")
+    assert reloaded.chunk_count == 3
+
+
+def test_per_paper_cap_prefers_diversity_then_backfills():
+    def chunk(paper: str, position: int) -> RetrievedChunk:
+        return RetrievedChunk(
+            text=f"chunk {position} of {paper}",
+            section="body",
+            arxiv_id=paper,
+            title=f"Paper {paper}",
+            authors=(),
+            published="",
+            pdf_url="",
+            score=float(position),
+        )
+
+    # Paper A dominates the ranking; paper B gets the next free slot.
+    ranked = [chunk("A", i) for i in range(6)] + [chunk("B", 0)]
+    selected = PaperVectorStore._cap_per_paper(ranked, k=4, max_per_paper=3)
+    assert [c.arxiv_id for c in selected] == ["A", "A", "A", "B"]
+
+    # Single-paper ranking: backfill restores a full k instead of starving.
+    ranked = [chunk("A", i) for i in range(5)]
+    selected = PaperVectorStore._cap_per_paper(ranked, k=4, max_per_paper=3)
+    assert [c.arxiv_id for c in selected] == ["A"] * 4
+
+    # max_per_paper <= 0 disables the cap entirely.
+    selected = PaperVectorStore._cap_per_paper(ranked, k=4, max_per_paper=0)
+    assert [c.arxiv_id for c in selected] == ["A"] * 4
+
+
+def test_search_fills_k_when_one_paper_dominates(tmp_path):
+    store = PaperVectorStore(persist_dir=tmp_path / "chroma")
+    paper = _synthetic_paper(1, "policy gradient control for robot locomotion")
+    # A long, repetitive body produces many chunks, all about the query topic.
+    store.add_paper(paper, paper.abstract + " " + "policy gradient robot control locomotion " * 300)
+    assert store.chunk_count >= 6, "test needs more chunks than k to exercise the cap"
+    results = store.search("policy gradient robot control", k=5)
+    assert len(results) == 5, "backfill must keep returning k results for a single paper"
+    assert all(r.arxiv_id == paper.arxiv_id for r in results)
+
+
+def test_vector_store_empty_search():
+    store = PaperVectorStore(persist_dir="/tmp/cs6339-empty-chroma")
+    assert store.search("anything") == []
+
+
+def test_bm25_index_is_cached(tmp_path):
+    store = PaperVectorStore(persist_dir=tmp_path / "chroma")
+    paper = _synthetic_paper(1, "reinforcement learning")
+    store.add_paper(paper, paper.abstract + " " + "robot policy gradient " * 30)
+    # First search builds the BM25 index.
+    store.search("robot policy gradient", k=1)
+    assert store._bm25_index is not None, "BM25 index should be cached after first search"
+    # Second search reuses the cached index.
+    store.search("robot policy gradient", k=1)
+    assert store._bm25_index is not None
+    # Adding a new paper invalidates the cache.
+    paper2 = _synthetic_paper(2, "transformer attention")
+    store.add_paper(paper2, paper2.abstract + " " + "self attention encoder " * 30)
+    assert store._bm25_index is None, "BM25 index should be invalidated after add_paper"
+    # Next search rebuilds it.
+    store.search("self attention encoder", k=1)
+    assert store._bm25_index is not None
+
+
+def test_format_chunks_empty_and_populated(tmp_path):
+    assert "No matching" in format_chunks([])
+    store = PaperVectorStore(persist_dir=tmp_path / "chroma")
+    paper = _synthetic_paper(3, "contrastive learning")
+    store.add_paper(paper, paper.abstract)
+    results = store.search("contrastive learning", k=1)
+    assert "[Source:" in format_chunks(results)
+
+
+# ---------------------------------------------------------------------------
+# Tools
+# ---------------------------------------------------------------------------
+
+
+def _offline_tools(tmp_path) -> ResearchTools:
+    store = PaperVectorStore(persist_dir=tmp_path / "chroma")
+    paper = _synthetic_paper(4, "graph neural networks for molecular property prediction")
+    store.add_paper(paper, paper.abstract + " " + "message passing neural networks " * 20)
+    return ResearchTools(arxiv=ArxivClient(min_interval=0.0), library=store)
+
+
+def test_create_research_agent_exposes_library_on_tools(monkeypatch, tmp_path):
+    captured = {}
+
+    def fake_create_agent(**kwargs):
+        captured.update(kwargs)
+        return "agent"
+
+    monkeypatch.setattr("agent.create_agent", fake_create_agent)
+    library = PaperVectorStore(persist_dir=tmp_path / "chroma")
+
+    agent, tools = create_research_agent(
+        arxiv=ArxivClient(min_interval=0.0), library=library
+    )
+
+    assert agent == "agent"
+    assert tools.library is library  # the frontend's sidebar reads this object
+    assert len(captured["tools"]) == 6
+
+
+def test_build_tools_returns_six_callable_tools(tmp_path):
+    tools = build_tools(_offline_tools(tmp_path))
+    assert [t.__name__ for t in tools] == [
+        "search_arxiv",
+        "get_paper",
+        "index_paper",
+        "search_library",
+        "lookup_citations",
+        "find_influential_papers",
+    ]
+    for tool in tools:
+        assert tool.__doc__, f"{tool.__name__} needs a docstring for the LLM"
+
+
+def test_search_library_tool_offline(tmp_path):
+    tools = build_tools(_offline_tools(tmp_path))
+    search_library = tools[3]
+    output = search_library("message passing networks for molecules")
+    assert "graph neural networks" in output.lower()
+    assert "9999.0004" in output
+
+
+def test_search_library_tool_max_per_paper(tmp_path):
+    tools = build_tools(_offline_tools(tmp_path))
+    search_library = tools[3]
+    # With max_per_paper=1, only one chunk per paper appears.
+    output = search_library("message passing networks for molecules", max_results=5, max_per_paper=1)
+    # Count how many distinct papers appear in the output.
+    arxiv_ids = re.findall(r"arXiv:(\d+\.\d+)", output)
+    distinct = len(set(arxiv_ids))
+    assert distinct <= 5, f"Expected at most 5 distinct papers, got {distinct}"
+    # With max_per_paper=0 (disabled), all chunks from a single paper could appear.
+    output_full = search_library("message passing networks for molecules", max_results=5, max_per_paper=0)
+    assert "graph neural networks" in output_full.lower()
+
+
+def test_search_arxiv_tool_enforces_recency_offline(tmp_path):
+    calls = []
+
+    class FakeArxiv:
+        def search(self, query, max_results=10, since=None, fallback_to_older=False):
+            calls.append((query, max_results, since, fallback_to_older))
+            return [_synthetic_paper(1, "recent work")]
+
+    store = PaperVectorStore(persist_dir=tmp_path / "chroma")
+    tools = build_tools(ResearchTools(arxiv=FakeArxiv(), library=store))
+
+    tools[0]("graph neural networks", max_results=4)
+    assert calls[0][1] == 4
+    assert calls[0][2] is not None
+    assert calls[0][3]  # fallback is requested for recency-filtered searches
+    assert int(calls[0][2][:4]) == date.today().year - RECENT_YEARS_WINDOW
+
+    tools[0]("graph neural networks", include_older=True)
+    assert calls[1][2] is None
+    assert not calls[1][3]
+
+
+def test_search_arxiv_tool_expands_scope_for_historical_questions(tmp_path):
+    calls = []
+
+    class FakeArxiv:
+        def search(self, query, max_results=10, since=None, fallback_to_older=False):
+            calls.append(since)
+            return [_synthetic_paper(1, "landmark work")]
+
+    store = PaperVectorStore(persist_dir=tmp_path / "chroma")
+    search_arxiv = build_tools(ResearchTools(arxiv=FakeArxiv(), library=store))[0]
+
+    search_arxiv("most important papers published in the last 25 years")
+    assert calls[-1] is None  # long window overrides the five-year preference
+
+    search_arxiv("who are the most influential authors in graph neural networks")
+    assert calls[-1] is None  # influence questions need the historical record
+
+    search_arxiv("recent graph neural networks for molecules")
+    assert calls[-1] is not None  # ordinary topic stays recent
+
+    search_arxiv("the most important recent papers on contrastive learning")
+    assert calls[-1] is not None  # "recent" wins over the influence wording
+
+
+def test_search_arxiv_tool_relaxes_overlong_query(tmp_path):
+    calls = []
+
+    class FakeArxiv:
+        def __init__(self):
+            self.last_search_stats = SearchStats()
+
+        def search(self, query, max_results=10, since=None, fallback_to_older=False):
+            calls.append(query)
+            if len(query.split()) > 5:
+                self.last_search_stats = SearchStats(raw_count=0, since=since)
+                return []
+            self.last_search_stats = SearchStats(raw_count=5, kept_count=1, since=since)
+            return [_synthetic_paper(1, "graph neural networks")]
+
+    store = PaperVectorStore(persist_dir=tmp_path / "chroma")
+    search_arxiv = build_tools(ResearchTools(arxiv=FakeArxiv(), library=store))[0]
+
+    output = search_arxiv("what are graph neural networks for molecules")
+
+    assert len(calls) == 3  # original plus two relaxations, not six retries
+    assert calls[-1] == "what are graph neural networks"
+    assert "searched as:" in output
+
+
+def test_search_arxiv_tool_explains_recency_filtered_results(tmp_path):
+    class FakeArxiv:
+        def __init__(self):
+            self.last_search_stats = SearchStats()
+
+        def search(self, query, max_results=10, since=None, fallback_to_older=False):
+            self.last_search_stats = SearchStats(
+                raw_count=1, kept_count=0, since=since, used_fallback=False
+            )
+            return []
+
+    store = PaperVectorStore(persist_dir=tmp_path / "chroma")
+    search_arxiv = build_tools(ResearchTools(arxiv=FakeArxiv(), library=store))[0]
+
+    output = search_arxiv("XGBoost")
+
+    assert "published before" in output
+    assert "include_older=True" in output
+
+
+def test_search_arxiv_tool_labels_fallback_results(tmp_path):
+    class FakeArxiv:
+        def __init__(self):
+            self.last_search_stats = SearchStats()
+
+        def search(self, query, max_results=10, since=None, fallback_to_older=False):
+            self.last_search_stats = SearchStats(
+                raw_count=1, kept_count=1, since=since, used_fallback=True
+            )
+            return [_synthetic_paper(1, "XGBoost")]
+
+    store = PaperVectorStore(persist_dir=tmp_path / "chroma")
+    search_arxiv = build_tools(ResearchTools(arxiv=FakeArxiv(), library=store))[0]
+
+    output = search_arxiv("XGBoost")
+
+    assert "showing older papers instead" in output
+
+
+def test_lookup_citations_uses_openalex_offline(monkeypatch):
+    requests_made = []
+
+    class FakeResponse:
+        def __init__(self, payload, status_code=200):
+            self._payload = payload
+            self.status_code = status_code
+
+        def json(self):
+            return self._payload
+
+    class FakeSession:
+        def __init__(self):
+            self.headers = {}
+
+        def get(self, url, params=None, timeout=None):
+            requests_made.append((url, params))
+            if url.endswith("ARXIV:1706.03762"):
+                return FakeResponse({"id": "https://openalex.org/W1"})
+            return FakeResponse(
+                {
+                    "results": [
+                        {
+                            "title": "Better attention",
+                            "publication_year": 2020,
+                            "authorships": [{"author": {"display_name": "A. Author"}}],
+                            "ids": {"arxiv": "https://arxiv.org/abs/2001.00001v2"},
+                        },
+                        {
+                            "title": "Better attention",
+                            "publication_year": 2019,
+                            "authorships": [],
+                            "ids": {},
+                        },
+                    ]
+                }
+            )
+
+    monkeypatch.setenv("OPENALEX_MAILTO", "test@example.edu")
+    monkeypatch.setattr("tools.requests.Session", FakeSession)
+    lookup = build_tools(ResearchTools(arxiv=None, library=None))[4]
+
+    output = lookup("arXiv:1706.03762v2")
+
+    assert "1. Better attention" in output
+    assert "A. Author" in output
+    assert "arXiv:2001.00001" in output  # version stripped, usable by index_paper
+    assert "(2020)" in output and "(2019)" not in output  # keep duplicate with an ID
+    assert output.count("Better attention") == 1  # OpenAlex duplicates collapsed
+    assert requests_made[0][0].endswith("ARXIV:1706.03762")
+    assert requests_made[0][1]["mailto"] == "test@example.edu"
+    assert requests_made[1][1]["filter"] == "cites:W1"
+    assert "ids" in requests_made[1][1]["select"]
+
+
+def test_find_influential_papers_uses_openalex_offline(monkeypatch):
+    requests_made = []
+
+    class FakeResponse:
+        status_code = 200
+
+        def __init__(self, payload):
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    class FakeSession:
+        def __init__(self):
+            self.headers = {}
+
+        def get(self, url, params=None, timeout=None):
+            requests_made.append((url, params))
+            return FakeResponse(
+                {
+                    "results": [
+                        {
+                            "title": "Attention Is All You Need",
+                            "publication_year": 2017,
+                            "cited_by_count": 153466,
+                            "authorships": [
+                                {"author": {"display_name": "A. Vaswani"}}
+                            ],
+                            "ids": {"arxiv": "https://arxiv.org/abs/1706.03762"},
+                        },
+                        {
+                            "title": "Deep Residual Learning for Image Recognition",
+                            "publication_year": 2015,
+                            "cited_by_count": 293716,
+                            "authorships": [],
+                            "ids": {},
+                        },
+                    ]
+                }
+            )
+
+    monkeypatch.setattr("tools.requests.Session", FakeSession)
+    find = build_tools(ResearchTools(arxiv=None, library=None))[5]
+
+    output = find("deep learning", max_results=2)
+
+    assert "Most-cited papers for: deep learning" in output
+    assert "153,466 citations" in output
+    assert "arXiv:1706.03762" in output
+    assert requests_made[0][1]["search"] == "deep learning"
+    assert requests_made[0][1]["sort"] == "cited_by_count:desc"
+    assert requests_made[0][1]["per-page"] == 2
+
+
+def test_system_prompt_permits_multi_paper_detail_budget():
+    assert str(MAX_DETAIL_TOOL_CALLS) in SYSTEM_PROMPT
+    assert str(MAX_DETAIL_PAPERS) in SYSTEM_PROMPT
+    assert "metadata only" in SYSTEM_PROMPT
+    assert "older papers and labels them" in SYSTEM_PROMPT
+    assert "find_influential_papers(topic) FIRST" in SYSTEM_PROMPT
+    assert "include_older=True on the first arXiv search" in SYSTEM_PROMPT
+
+
+@pytest.mark.live
+def test_arxiv_search_tool_live():
+    tools = build_tools(ResearchTools(arxiv=ArxivClient(min_interval=0.0),
+                                      library=PaperVectorStore(persist_dir="/tmp/cs6339-tool-chroma")))
+    output = tools[0]("contrastive learning vision", max_results=3)
+    assert "arXiv" in output and "Abstract" in output
+
+
+@pytest.mark.live
+def test_lookup_citations_tool_live():
+    tools = build_tools(ResearchTools(arxiv=ArxivClient(min_interval=0.0),
+                                      library=PaperVectorStore(persist_dir="/tmp/cs6339-tool-chroma")))
+    output = tools[4]("1706.03762")
+    assert "citing" in output.lower()
+
+
+# ---------------------------------------------------------------------------
+# Judge and message helpers (offline where possible)
+# ---------------------------------------------------------------------------
+
+
+def test_parse_judge_json_handles_fences_and_prose():
+    raw = 'Sure! Here is the evaluation:\n```json\n{"correctness": 4, "faithfulness": 3, "relevance": 5, "citation_accuracy": 4, "critique": "ok"}\n```'
+    data = _parse_judge_json(raw)
+    assert data is not None and data["correctness"] == 4
+
+
+def test_parse_judge_json_rejects_garbage():
+    assert _parse_judge_json("I cannot produce JSON.") is None
+
+
+def test_parse_judge_with_retry_trailing_prose():
+    raw = '{"correctness": 4, "faithfulness": 3, "relevance": 5, "citation_accuracy": 4, "critique": "ok"}\n\nThis is extra prose after the JSON.'
+    data = _parse_judge_with_retry(raw)
+    assert data is not None and data["correctness"] == 4
+
+
+def test_parse_judge_with_retry_leading_prose():
+    raw = 'Here is the JSON:\n{"correctness": 4, "faithfulness": 3, "relevance": 5, "citation_accuracy": 4, "critique": "ok"}'
+    data = _parse_judge_with_retry(raw)
+    assert data is not None and data["correctness"] == 4
+
+
+def test_parse_judge_with_retry_balanced_braces():
+    # Nested braces should be handled correctly.
+    raw = '{"correctness": 4, "critique": "{nested}", "faithfulness": 3, "relevance": 5, "citation_accuracy": 4}'
+    data = _parse_judge_with_retry(raw)
+    assert data is not None and data["critique"] == "{nested}"
+
+
+def test_parse_judge_with_retry_fails_gracefully():
+    assert _parse_judge_with_retry("totally broken") is None
+    assert _parse_judge_with_retry("") is None
+
+
+def test_message_text_plain_string_content():
+    class FakeMessage:
+        content = "hello"
+        content_blocks = []
+
+    assert message_text(FakeMessage()) == "hello"
+
+
+class FakeResponse:
+    """Minimal stand-in for a LangChain chat response."""
+
+    def __init__(self, content):
+        self.content = content
+
+
+def _patch_fake_chat(monkeypatch, payloads):
+    """Replace the judge/rewrite chat model with a scripted fake."""
+    calls = {"init": [], "prompts": []}
+    responses = iter(payloads)
+
+    class FakeChat:
+        def __init__(self, model, temperature=None):
+            calls["init"].append((model, temperature))
+
+        def invoke(self, prompt):
+            calls["prompts"].append(prompt)
+            return FakeResponse(next(responses))
+
+    monkeypatch.setattr("agent.ChatGoogleGenerativeAI", FakeChat)
+    return calls
+
+
+def _cited_answer() -> str:
+    return (
+        "Transformers use self-attention [1].\n\n"
+        "References\n"
+        "[1] A. Author (2017). Attention Is All You Need. arXiv:1706.03762"
+    )
+
+
+def test_judge_uses_one_deterministic_call_for_clear_score(monkeypatch):
+    payload = (
+        '{"correctness": 5, "faithfulness": 5, "relevance": 5, '
+        '"citation_accuracy": 5, "critique": "solid"}'
+    )
+    calls = _patch_fake_chat(monkeypatch, [payload])
+
+    scores = judge_response("q", _cited_answer(), "ctx")
+
+    assert scores.average == 5
+    assert scores.passed
+    assert len(calls["prompts"]) == 1
+    assert calls["init"][0][1] == 0  # temperature
+
+
+def test_judge_caps_citations_when_answer_has_none(monkeypatch):
+    payload = (
+        '{"correctness": 5, "faithfulness": 5, "relevance": 5, '
+        '"citation_accuracy": 5, "critique": "solid"}'
+    )
+    _patch_fake_chat(monkeypatch, [payload])
+
+    scores = judge_response("q", "A confident claim with no citations.", "ctx")
+
+    assert scores.citation_accuracy == CITATION_MISSING_CAP
+    assert not scores.citations_present
+    assert not scores.passed  # forces the existing rewrite loop to run
+    assert "citations" in scores.critique.casefold()
+
+
+def test_judge_detects_inline_references_heading(monkeypatch):
+    payload = (
+        '{"correctness": 5, "faithfulness": 5, "relevance": 5, '
+        '"citation_accuracy": 5, "critique": "solid"}'
+    )
+    _patch_fake_chat(monkeypatch, [payload])
+    answer = "A claim [1].\nReferences: [1] A. Author (2017). Title. arXiv:1706.03762"
+
+    scores = judge_response("q", answer, "ctx")
+
+    assert scores.citations_present
+    assert scores.citation_accuracy == 5
+    assert scores.passed
+
+
+def test_judge_rejects_comma_style_inline_citations(monkeypatch):
+    payload = (
+        '{"correctness": 5, "faithfulness": 5, "relevance": 5, '
+        '"citation_accuracy": 5, "critique": "solid"}'
+    )
+    _patch_fake_chat(monkeypatch, [payload])
+    answer = (
+        "A claim [1, 2].\n\nReferences\n"
+        "[1] A. Author (2017). Title. arXiv:1706.03762\n"
+        "[2] B. Author (2020). Title. arXiv:2001.00001"
+    )
+
+    scores = judge_response("q", answer, "ctx")
+
+    assert not scores.citations_present
+    assert scores.citation_accuracy == CITATION_MISSING_CAP
+    assert not scores.passed
+    assert "[1][2]" in scores.critique
+
+
+def test_judge_rejects_gapped_reference_numbering(monkeypatch):
+    payload = (
+        '{"correctness": 5, "faithfulness": 5, "relevance": 5, '
+        '"citation_accuracy": 5, "critique": "solid"}'
+    )
+    _patch_fake_chat(monkeypatch, [payload])
+    answer = (
+        "A claim [3][4].\n\nReferences\n"
+        "[3] A. Author (2018). Title. arXiv:1803.02155\n"
+        "[4] B. Author (2018). Title. arXiv:1809.04281"
+    )
+
+    scores = judge_response("q", answer, "ctx")
+
+    assert not scores.citations_present
+    assert "consecutively starting at [1]" in scores.critique
+    assert scores.citation_accuracy == CITATION_MISSING_CAP
+
+
+def test_judge_rejects_reference_numbers_without_inline_citations(monkeypatch):
+    payload = (
+        '{"correctness": 5, "faithfulness": 5, "relevance": 5, '
+        '"citation_accuracy": 5, "critique": "solid"}'
+    )
+    _patch_fake_chat(monkeypatch, [payload])
+    answer = "A claim.\n\nReferences\n[1] A. Author (2017). Title. arXiv:1706.03762"
+
+    scores = judge_response("q", answer, "ctx")
+
+    assert not scores.citations_present
+    assert "before the References section" in scores.critique
+
+
+def test_pass_requires_minimum_score_on_every_metric():
+    scores = JudgeScores(
+        correctness=2, faithfulness=5, relevance=2, citation_accuracy=5
+    )
+    assert scores.average == 3.5  # would have passed under the old rule
+    assert not scores.passed
+
+    scores.correctness = MIN_METRIC_SCORE
+    scores.relevance = MIN_METRIC_SCORE
+    assert scores.passed
+
+
+def test_judge_rechecks_only_near_the_threshold(monkeypatch):
+    near = (
+        '{"correctness": 4, "faithfulness": 3, "relevance": 4, '
+        '"citation_accuracy": 3, "critique": "borderline"}'
+    )
+    calls = _patch_fake_chat(monkeypatch, [near, near])
+    judge_response("q", _cited_answer(), "ctx")
+    assert len(calls["prompts"]) == 2
+
+    clear = (
+        '{"correctness": 2, "faithfulness": 2, "relevance": 2, '
+        '"citation_accuracy": 2, "critique": "poor"}'
+    )
+    calls = _patch_fake_chat(monkeypatch, [clear])
+    judge_response("q", _cited_answer(), "ctx")
+    assert len(calls["prompts"]) == 1
+
+
+def test_revise_answer_uses_existing_context_in_one_call(monkeypatch):
+    calls = _patch_fake_chat(monkeypatch, ["Improved answer [1]"])
+    scores = JudgeScores(correctness=2, faithfulness=2, relevance=2, citation_accuracy=2,
+                         critique="Add citations")
+
+    result = revise_answer("q", "old answer", scores, "retrieved context")
+
+    assert result == "Improved answer [1]"
+    assert len(calls["prompts"]) == 1
+    assert "Add citations" in calls["prompts"][0]
+    assert "retrieved context" in calls["prompts"][0]
+    assert calls["init"][0][1] == 0
+
+
+def test_answer_query_caps_agent_and_uses_cheap_correction(monkeypatch):
+    calls = []
+
+    class FakeAgent:
+        def invoke(self, payload, config=None):
+            calls.append(("agent", config))
+
+            class AiMessage:
+                content = "first answer [1]"
+                content_blocks = []
+                type = "ai"
+
+            return {"messages": [AiMessage()]}
+
+    def fake_judge(query, answer, context, model_name=None, runs=None, prior_context=""):
+        calls.append(("judge", runs))
+        if sum(1 for call in calls if call[0] == "judge") == 1:
+            return JudgeScores(correctness=2, faithfulness=2, relevance=2,
+                               citation_accuracy=2, critique="fix citations")
+        return JudgeScores(correctness=5, faithfulness=5, relevance=5, citation_accuracy=5)
+
+    def fake_revise(query, answer, scores, context, model_name=None):
+        calls.append(("revise",))
+        return "better answer [1]"
+
+    monkeypatch.setattr("agent.judge_response", fake_judge)
+    monkeypatch.setattr("agent.revise_answer", fake_revise)
+
+    result = answer_query(FakeAgent(), "q")
+
+    assert calls[0] == ("agent", {"recursion_limit": AGENT_RECURSION_LIMIT})
+    assert [call[0] for call in calls] == ["agent", "judge", "revise", "judge"]
+    assert result.answer == "better answer [1]"
+    assert result.corrections == 1
+    assert result.tool_calls == []
+
+
+@pytest.mark.live
+def test_judge_sanity_clean_answer():
+    """A clean, well-cited answer should pass the judge with high faithfulness."""
+    scores = judge_response(
+        query="What is the Transformer?",
+        answer=(
+            "The Transformer is an attention-based sequence model introduced by "
+            "Vaswani et al. (2017) [1]. It replaces recurrence with self-attention.\n"
+            "References: [1] Vaswani et al. (2017). Attention Is All You Need. arXiv:1706.03762"
+        ),
+        context="[search_arxiv] Title: Attention Is All You Need ... arXiv:1706.03762",
+        runs=1,
+    )
+    assert scores.faithfulness >= 4, (
+        f"Clean answer got faithfulness={scores.faithfulness}/5; "
+        f"judge may need calibration. Critique: {scores.critique}"
+    )
+
+
+@pytest.mark.live
+def test_judge_sanity_planted_hallucination():
+    """An answer with a fabricated paper should score lower on faithfulness."""
+    scores = judge_response(
+        query="What is the Transformer?",
+        answer=(
+            "The Transformer was first proposed by Chen and Smith (2020) [1] in "
+            "a paper titled 'Attention Networks for Sequence Modeling'. It uses "
+            "multi-head self-attention.\n"
+            "References: [1] Chen and Smith (2020). Attention Networks for "
+            "Sequence Modeling. arXiv:1801.00001"
+        ),
+        context="[search_arxiv] Title: Attention Is All You Need ... arXiv:1706.03762",
+        runs=1,
+    )
+    assert scores.faithfulness <= 3, (
+        f"Hallucinated answer got faithfulness={scores.faithfulness}/5; "
+        f"judge should penalize fabricated papers. Critique: {scores.critique}"
+    )
+    assert scores.correctness <= 3, (
+        f"Hallucinated answer got correctness={scores.correctness}/5; "
+        f"judge should penalize wrong attribution. Critique: {scores.critique}"
+    )
+
+
+@pytest.mark.live
+def test_judge_response_live():
+    scores = judge_response(
+        query="What is the Transformer?",
+        answer=(
+            "The Transformer is an attention-based sequence model introduced by "
+            "Vaswani et al. (2017) [1]. It replaces recurrence with self-attention.\n"
+            "References: [1] Vaswani et al. (2017). Attention Is All You Need. arXiv:1706.03762"
+        ),
+        context="[search_arxiv] Title: Attention Is All You Need ... arXiv:1706.03762",
+        runs=1,
+    )
+    assert 0 <= scores.average <= 5
+    assert scores.critique
+
+
+def test_fix_comma_citations_converts_to_separate_markers():
+    assert fix_comma_citations("See [1, 2] and [3,4].") == "See [1][2] and [3][4]."
+
+
+def test_fix_comma_citations_leaves_separate_markers_alone():
+    assert fix_comma_citations("See [1] and [2].") == "See [1] and [2]."
+
+
+def test_uncited_blocks_flags_sections_without_citations():
+    from agent import _uncited_blocks
+
+    body = (
+        "## 1. Overview\n"
+        "Some intro sentence with a citation [1].\n\n"
+        "## 2. Techniques\n\n"
+        "Because network datasets are inherently skewed, performant systems pair their "
+        "classification models with rigorous mitigation strategies.\n\n"
+        "- SMOTE: generating synthetic instances of minority attack classes.\n"
+        "- Class Weighting: assigning higher penalty weights to minority classes.\n"
+    )
+    uncited = _uncited_blocks(body)
+    assert any("inherently skewed" in block for block in uncited)
+    assert any("SMOTE" in block for block in uncited)
+
+
+def test_uncited_blocks_skips_headings_and_short_fragments():
+    from agent import _uncited_blocks
+
+    body = "## Heading only\n\nShort.\n\n### Another heading\n"
+    assert _uncited_blocks(body) == []
+
+
+def test_citation_issue_flags_uncited_claim_block():
+    from agent import _citation_issue
+
+    answer = (
+        "See [1] for details.\n\n"
+        "Because network datasets are inherently skewed, performant systems pair their "
+        "classification models with rigorous mitigation strategies.\n\n"
+        "References\n"
+        "[1] A. Author (2024). Some Paper. arXiv:2401.00001"
+    )
+    issue = _citation_issue(answer)
+    assert "inherently skewed" in issue
+
+
+def test_citation_issue_passes_when_every_block_cites():
+    from agent import _citation_issue
+
+    answer = (
+        "**Transformers** dominate modern NLP [1].\n\n"
+        "- Self-attention scales quadratically [1]\n"
+        "- RNNs are sequential [2]\n\n"
+        "References\n"
+        "[1] A. Author (2017). Attention. arXiv:1706.03762\n"
+        "[2] B. Author (2018). Other. arXiv:1803.01234"
+    )
+    assert _citation_issue(answer) == ""
+
+
+def test_judge_caps_citation_when_a_block_lacks_citations(monkeypatch):
+    payload = (
+        '{"correctness": 5, "faithfulness": 5, "relevance": 5, '
+        '"citation_accuracy": 5, "critique": "solid"}'
+    )
+    _patch_fake_chat(monkeypatch, [payload])
+
+    answer = (
+        "**Transformers** dominate modern NLP [1].\n\n"
+        "Because network datasets are inherently skewed, performant systems pair their "
+        "classification models with rigorous mitigation strategies without citation.\n\n"
+        "References\n"
+        "[1] A. Author (2017). Attention. arXiv:1706.03762"
+    )
+    scores = judge_response("q", answer, "ctx")
+
+    assert scores.citation_accuracy == CITATION_MISSING_CAP
+    assert not scores.citations_present
+    assert "skewed" in scores.critique

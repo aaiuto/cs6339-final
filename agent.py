@@ -1,0 +1,712 @@
+"""Academic Research Assistant: research agent + AI-as-a-judge evaluation.
+
+Pipeline per query:
+  1. The research agent (LangChain ``create_agent``) answers using its tools:
+     arXiv search, paper retrieval, PDF indexing, library search, and
+     OpenAlex citation lookup. Its tool loop is capped.
+  2. A deterministic judge (temperature 0) scores the answer on four 0-5
+     metrics (correctness, faithfulness, relevance, citation accuracy). One
+     call is normally enough; a second call is only made when the score is
+     close to the pass threshold, where judge noise could flip the decision.
+  3. If the average score is below the threshold, one self-correction pass
+     rewrites the answer from the existing retrieved context and critique
+     (no new tool loop), then re-scores once.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import statistics
+import time
+from dataclasses import dataclass, field
+
+from dotenv import load_dotenv
+from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential_jitter
+
+from langchain.agents import create_agent
+from langchain_google_genai import ChatGoogleGenerativeAI
+
+from arxiv_api import ArxivClient
+from tools import RECENT_YEARS_WINDOW, ResearchTools, build_tools
+from vector_store import PaperVectorStore
+
+load_dotenv()
+
+DEFAULT_MODEL = "google_genai:gemini-3.5-flash-lite"
+JUDGE_MODEL = os.getenv("JUDGE_MODEL", DEFAULT_MODEL)
+JUDGE_RUNS = 1
+JUDGE_RECHECK_MARGIN = 0.5  # re-judge once only when this close to the threshold
+PASS_THRESHOLD = 3.5
+MIN_METRIC_SCORE = 3  # no metric below this may pass, even if the average is 3.5+
+CITATION_MISSING_CAP = 1  # citation score when required citations are absent
+MAX_CORRECTIONS = 1
+MAX_AGENT_TOOL_CALLS = 3  # soft budget for a single-paper question
+MAX_DETAIL_TOOL_CALLS = 6  # soft budget when several papers need a closer read
+MAX_DETAIL_PAPERS = 3
+# Hard safety net, deliberately generous: LangGraph counts super-steps, so one
+# model->tool round is ~2 ticks; 8 only fit ~3 rounds and killed otherwise
+# valid runs. 30 bounds runaway loops without constraining normal queries.
+AGENT_RECURSION_LIMIT = 30
+METRICS = ("correctness", "faithfulness", "relevance", "citation_accuracy")
+
+SYSTEM_PROMPT = f"""You are an academic research assistant for CS/AI literature reviews.
+
+Capabilities:
+- search_arxiv: search the arXiv preprint server (title/abstract metadata).
+- get_paper: fetch one paper's metadata and abstract by arXiv ID.
+- index_paper: download a paper's PDF and index its full text locally.
+- search_library: search the full text of papers already indexed with index_paper.
+- lookup_citations: find influential papers that cite a given arXiv paper (OpenAlex).
+- find_influential_papers: rank the most-cited papers on a topic via OpenAlex.
+
+Working strategy (be economical):
+1. For a new topic, start with ONE search_arxiv using a few plain keywords (every word must appear in the metadata). Results prefer the last {RECENT_YEARS_WINDOW} years; if none match, the tool returns older papers and labels them, so do not waste a retry.
+2. For "most important / influential / foundational / landmark papers" or broad historical overviews, call find_influential_papers(topic) FIRST; it ranks by citation count, which arXiv keyword relevance cannot do. Use its arXiv IDs with get_paper/index_paper or lookup_citations when detail is needed. For other questions spanning more than {RECENT_YEARS_WINDOW} years, pass include_older=True on the first arXiv search.
+3. If the question needs detail beyond abstracts (methods, results, comparisons), call index_paper on the most relevant paper, then search_library once. Stay within {MAX_AGENT_TOOL_CALLS} tool calls for a single-paper question.
+4. For "who cites / what built on / follow-ups" questions, use lookup_citations instead of another search. Its results include arXiv IDs when available; pass those IDs directly to get_paper or index_paper.
+5. When the question asks for SEVERAL papers with specific details (for example, "find papers that cite X and explain how each improves attention"), you may use up to {MAX_DETAIL_TOOL_CALLS} tool calls and index at most {MAX_DETAIL_PAPERS} citing papers. Prioritize the most relevant ones and list the rest from metadata only.
+6. Only if the first search returns nothing relevant, retry search_arxiv once with broader terms. Otherwise synthesize the answer from what you already retrieved.
+
+Grounding rules (strict):
+- Every factual claim must come from retrieved results. Never invent papers, authors, dates, results, or DOIs.
+- Describe methods or results only for papers whose full text you actually retrieved; for papers known only from metadata, give the citation without inventing details.
+- Cite sources inline with separate bracketed numbers, e.g. [1][3] (never [1, 3]), and end with a "References" section mapping each number to: authors (year). Title. arXiv ID or DOI.
+- If retrieval returns nothing relevant, say so plainly and suggest a narrower query.
+- Only answer academic CS/AI research questions; politely decline non-academic topics.
+"""
+
+JUDGE_PROMPT = """You are an impartial evaluator of a research assistant's answer to an academic literature query.
+
+Query:
+{query}
+
+Assistant answer:
+{answer}
+
+Source context the assistant had access to (from its tool calls):
+{context}
+
+Score the answer on each metric as an integer from 0 to 5 (5 = excellent):
+- correctness: are the factual claims accurate (established facts, right papers, right attribution)?
+- faithfulness: is every claim grounded in the source context, with no hallucinated papers, results, or details? Go through the answer claim by claim — a claim that is true general knowledge but is not supported by the source context is ungrounded; penalize it (do not reward confident, plausible-sounding prose). A paper that sounds plausible but is not in the source context is a hallucination — penalize heavily. If the answer correctly declines to answer because no relevant sources were found, score faithfulness high (nothing to be unfaithful about).
+- relevance: does the answer address all parts of the query without irrelevant digressions?
+- citation_accuracy: does the answer use bracketed inline citations like [1] for factual claims and end with a "References" section mapping each number to a real, relevant paper from the source context? Check the answer section by section: every paragraph, bullet, and claim-bearing sentence must carry at least one inline citation. Name any uncited section or claim in your critique and score 0-1. Score 0-1 if citations are missing or incomplete, even when the claims themselves sound correct. Do not award credit merely for the absence of wrong citations.
+
+Respond with ONLY a JSON object, no prose, in exactly this shape:
+{{"correctness": <0-5>, "faithfulness": <0-5>, "relevance": <0-5>, "citation_accuracy": <0-5>, "critique": "<2-4 sentence critique focused on the weakest metric>"}}
+"""
+
+REWRITE_PROMPT = """Revise an answer to an academic literature query, using ONLY the source
+context below as evidence.
+
+Original query:
+{query}
+
+Previous answer:
+{answer}
+
+Reviewer score: {average:.1f}/5
+Reviewer critique: {critique}
+
+Rules (strict):
+- Every factual claim must come from the source context. Never invent papers, authors, dates, results, or DOIs.
+- Cite sources inline with separate bracketed numbers, e.g. [1][3] (never [1, 3]), and end with a "References" section mapping each number to: authors (year). Title. arXiv ID or DOI.
+- Remove any claim the context does not support rather than guessing.
+- Address every part of the original query; do not mention the critique or the review process in your answer.
+
+Source context:
+{context}
+
+Improved answer:
+"""
+
+INLINE_CITATION_RE = re.compile(r"\[\d+\]")
+COMMA_CITATION_RE = re.compile(r"\[\s*(\d+(?:\s*,\s*\d+)+)\s*\]")
+REFERENCES_RE = re.compile(
+    r"(?im)^[ \t]*(?:#{1,6}[ \t]*)?\*{0,2}references\*{0,2}[ \t]*:?"
+)
+
+
+def _uncited_blocks(body: str, min_chars: int = 60) -> list[str]:
+    """List claim-bearing body blocks that carry no inline citation.
+
+    Blocks are paragraph/bullet groups separated by blank lines. Heading-only
+    blocks and short connective fragments (under ``min_chars``) are skipped.
+    """
+    uncited = []
+    for block in re.split(r"\n\s*\n", body):
+        lines = [line.strip() for line in block.splitlines() if line.strip()]
+        if not lines:
+            continue
+        if all(line.startswith("#") for line in lines):
+            continue  # headings are not claims
+        text = " ".join(lines)
+        text = re.sub(r"^[-*\u2022]\s+", "", text).strip()
+        if len(text) < min_chars:
+            continue
+        if not INLINE_CITATION_RE.search(text):
+            uncited.append(text[:80] + ("…" if len(text) > 80 else ""))
+    return uncited
+
+
+def _citation_issue(answer: str) -> str:
+    """Explain a failed structural citation check, for the judge critique."""
+    reference = REFERENCES_RE.search(answer)
+    if reference is None:
+        return "No References section was found; add inline citations and a References list."
+    body = answer[: reference.start()]
+    reference_text = answer[reference.start():]
+    if COMMA_CITATION_RE.search(body):
+        return "Inline citations use [1, 2] style; use separate [1][2] markers."
+    if not INLINE_CITATION_RE.search(body):
+        return "No bracketed inline citations were found before the References section."
+    uncited = _uncited_blocks(body)
+    if uncited:
+        return "Body content has no inline citation: " + " | ".join(uncited)
+    body_numbers = {int(n) for n in re.findall(r"\[(\d+)\]", body)}
+    defined_numbers = {int(n) for n in re.findall(r"\[(\d+)\]", reference_text)}
+    defined_numbers |= {int(n) for n in re.findall(r"(?m)^[ \t]*(\d+)\.", reference_text)}
+    if body_numbers - defined_numbers:
+        return "Every inline [n] must map to a numbered entry in References."
+    if defined_numbers and defined_numbers != set(range(1, max(defined_numbers) + 1)):
+        return "References must be numbered consecutively starting at [1]."
+    return ""
+
+
+def fix_comma_citations(answer: str) -> str:
+    """Automatically converts [1, 2] style citations to [1][2] style.
+    This is a safe, deterministic transformation that preserves the content."""
+    def _replace(match: re.Match) -> str:
+        nums = match.group(1).replace(" ", "").split(",")
+        return "".join(f"[{n}]" for n in nums)
+    return COMMA_CITATION_RE.sub(_replace, answer)
+
+
+def _has_required_citations(answer: str) -> bool:
+    """Structural check the judge cannot be trusted to make on its own.
+
+    Numbered entries in the References list (``[1]``) do not count as inline
+    citations. A ``[n]`` marker must appear in the body before that heading.
+    """
+    return not _citation_issue(answer)
+
+
+def parse_reference_map(answer: str) -> dict[str, str]:
+    """Map each ``[n]`` reference in the answer to its arXiv ID.
+
+    Parses the References section itself -- the agent's own numbering -- which
+    is the only reliable place where the ``[n]`` <-> arXiv ID pairing is
+    recorded. Entries may be written either ``[1] ... arXiv:1706.03762`` or
+    ``1. ... arXiv:1706.03762``; entries without an arXiv ID are skipped.
+    """
+    reference = REFERENCES_RE.search(answer)
+    if not reference:
+        return {}
+    mapping: dict[str, str] = {}
+    for line in answer[reference.start():].splitlines():
+        match = re.match(r"^\s*(?:\[(\d+)\]|(\d+)\.)\s*(.*)$", line)
+        if not match:
+            continue
+        number = match.group(1) or match.group(2)
+        rest = match.group(3)
+        id_match = re.search(r"arXiv:([\w./-]+)", rest)
+        if number and id_match:
+            mapping[number] = id_match.group(1).rstrip(".")
+    return mapping
+
+
+@dataclass
+class JudgeScores:
+    """The four judge metrics, an actionable critique, and a citation check."""
+
+    correctness: int = 0
+    faithfulness: int = 0
+    relevance: int = 0
+    citation_accuracy: int = 0
+    critique: str = ""
+    citations_present: bool = True
+
+    @property
+    def average(self) -> float:
+        return (self.correctness + self.faithfulness + self.relevance + self.citation_accuracy) / 4
+
+    @property
+    def passed(self) -> bool:
+        metrics = (self.correctness, self.faithfulness, self.relevance, self.citation_accuracy)
+        return (
+            self.average >= PASS_THRESHOLD
+            and all(score >= MIN_METRIC_SCORE for score in metrics)
+            and self.citations_present
+        )
+
+
+@dataclass
+class EvaluatedAnswer:
+    """A query answer together with its evaluation metadata."""
+
+    query: str
+    answer: str
+    scores: JudgeScores
+    corrections: int = 0
+    retrieved_context: str = ""
+    tool_calls: list[str] = field(default_factory=list)
+    timing: dict[str, float] = field(default_factory=dict)
+
+
+def message_text(message) -> str:
+    """Extract readable text from a LangChain message."""
+    text = " ".join(
+        block["text"]
+        for block in getattr(message, "content_blocks", [])
+        if isinstance(block, dict) and block.get("type") == "text"
+    )
+    return text or str(message.content)
+
+
+def collect_context(result: dict) -> str:
+    """Gather the tool-result messages an agent run produced, for the judge."""
+    parts = []
+    for message in result.get("messages", []):
+        if getattr(message, "type", "") == "tool":
+            parts.append(f"[{getattr(message, 'name', 'tool')}] {message.content}")
+    return "\n\n".join(parts)
+
+
+def _response_text(response) -> str:
+    """Flatten a chat response that may carry text as a string or block list."""
+    content = response.content
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict):
+                parts.append(str(block.get("text", "")))
+            else:
+                parts.append(str(getattr(block, "text", block)))
+        return " ".join(parts)
+    return str(content)
+
+
+def _parse_judge_json(raw: str) -> dict | None:
+    """Extract the first JSON object from judge output, tolerating code fences
+    and trailing prose.
+
+    The LLM sometimes wraps JSON in markdown fences, appends explanation after
+    the closing brace, or adds a preamble. This function strips all that and
+    tries to parse the first balanced ``{...}`` block it finds.
+    """
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+
+    # Strip markdown fences: ```json ... ``` or just ``` ... ```
+    if cleaned.startswith("```"):
+        cleaned = cleaned.strip("`").strip()
+        if cleaned.lower().startswith("json"):
+            cleaned = cleaned[4:].strip()
+
+    # Find the first balanced { ... } block.
+    brace_depth = 0
+    start = end = -1
+    for i, ch in enumerate(cleaned):
+        if ch == "{":
+            if brace_depth == 0:
+                start = i
+            brace_depth += 1
+        elif ch == "}":
+            brace_depth -= 1
+            if brace_depth == 0 and start != -1:
+                end = i
+                break
+
+    if start == -1 or end == -1:
+        return None
+
+    snippet = cleaned[start : end + 1]
+    try:
+        data = json.loads(snippet)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    return data
+
+
+def _parse_judge_with_retry(raw: str, max_retries: int = 2) -> dict | None:
+    """Try to parse judge JSON, with optional sanitisation retries.
+
+    If the first parse fails, strip common LLM artefacts (trailing prose
+    after the closing brace, extra text before the opening brace) and retry.
+    """
+    result = _parse_judge_json(raw)
+    if result is not None:
+        return result
+
+    # Retry 1: trim trailing text after the last closing brace.
+    cleaned = raw.strip()
+    brace_end = cleaned.rfind("}")
+    if brace_end > 0:
+        result = _parse_judge_json(cleaned[: brace_end + 1])
+        if result is not None:
+            return result
+
+    # Retry 2: trim leading text before the first opening brace.
+    brace_start = cleaned.find("{")
+    if brace_start > 0:
+        result = _parse_judge_json(cleaned[brace_start:])
+        if result is not None:
+            return result
+
+    # Retry 3: try each retry iteration with progressive truncation.
+    for _ in range(max_retries - 1):
+        trimmed = cleaned[: len(cleaned) - 50]
+        if len(trimmed) < 20:
+            break
+        result = _parse_judge_json(trimmed)
+        if result is not None:
+            return result
+
+    return None
+
+
+def _clamp(value) -> int:
+    try:
+        return max(0, min(5, int(value)))
+    except (TypeError, ValueError):
+        return 0
+
+
+def judge_response(
+    query: str,
+    answer: str,
+    context: str,
+    model_name: str = JUDGE_MODEL,
+    runs: int = JUDGE_RUNS,
+    prior_context: str | None = None,
+) -> JudgeScores:
+    """Score an answer with a deterministic judge (one call by default).
+
+    A second call is made only when the first score is close to the pass
+    threshold, where judge noise could flip the pass/fail decision. Pass
+    ``runs > 1`` explicitly to force repeated judging and median-izing.
+    Missing inline citations or a References section are enforced in code:
+    the judge alone tends to score that metric vacuously as 5/5.
+    """
+    judge = ChatGoogleGenerativeAI(
+        model=model_name.removeprefix("google_genai:"), temperature=0
+    )
+    all_context = ""
+    if prior_context:
+        all_context += f"Prior conversation context:\n{prior_context[:12_000]}\n\n---\n\n"
+    all_context += f"Current-turn context:\n{context[:12_000]}" if context else "(no tool results recorded)"
+    prompt = JUDGE_PROMPT.format(
+        query=query, answer=answer, context=all_context
+    )
+
+    def judge_once() -> dict | None:
+        raw = _response_text(_with_retries(judge.invoke, prompt))
+        return _parse_judge_with_retry(raw)
+
+    judgments: list[dict] = []
+    for _ in range(max(1, runs)):
+        data = judge_once()
+        if data is not None:
+            judgments.append(data)
+
+    if runs == 1 and judgments:
+        first_average = sum(_clamp(judgments[0].get(metric)) for metric in METRICS) / len(METRICS)
+        if abs(first_average - PASS_THRESHOLD) <= JUDGE_RECHECK_MARGIN:
+            data = judge_once()
+            if data is not None:
+                judgments.append(data)
+
+    citations_present = _has_required_citations(answer)
+    if not judgments:
+        critique = "Judge returned no parsable scores."
+        if not citations_present:
+            critique = _citation_issue(answer) + " " + critique
+        return JudgeScores(
+            critique=critique,
+            citations_present=citations_present,
+        )
+
+    critiques = [str(data.get("critique", "")) for data in judgments]
+
+    def median(metric: str) -> int:
+        return int(statistics.median([_clamp(data.get(metric)) for data in judgments]))
+
+    scores = JudgeScores(
+        correctness=median("correctness"),
+        faithfulness=median("faithfulness"),
+        relevance=median("relevance"),
+        citation_accuracy=median("citation_accuracy"),
+        critique=sorted(critiques, key=len)[len(critiques) // 2],
+        citations_present=citations_present,
+    )
+    if not citations_present:
+        scores.citation_accuracy = min(scores.citation_accuracy, CITATION_MISSING_CAP)
+        scores.critique = (
+            _citation_issue(answer) + " "
+            + (scores.critique or "Add inline citations for the factual claims.")
+        )
+    return scores
+
+
+def revise_answer(
+    query: str,
+    answer: str,
+    scores: JudgeScores,
+    context: str,
+    model_name: str = DEFAULT_MODEL,
+) -> str:
+    """Rewrite a low-scoring answer in one call, reusing retrieved context.
+
+    The critique and the original tool results are enough to fix most issues;
+    re-running the whole tool-using agent would cost several extra LLM calls.
+    """
+    model = ChatGoogleGenerativeAI(
+        model=model_name.removeprefix("google_genai:"), temperature=0
+    )
+    prompt = REWRITE_PROMPT.format(
+        query=query,
+        answer=answer,
+        average=scores.average,
+        critique=scores.critique or "The answer scored below the acceptance threshold.",
+        context=context[:24_000] or "(no tool results recorded)",
+    )
+    return _response_text(_with_retries(model.invoke, prompt))
+
+
+def _should_retry(exc: BaseException) -> bool:
+    """Retry transient server-side failures, but not client errors (400 etc.)."""
+    if isinstance(exc, (ConnectionError, TimeoutError)):
+        return True
+    text = f"{type(exc).__name__}: {exc}".casefold()
+    return any(
+        marker in text
+        for marker in ("500", "502", "503", "429", "unavailable", "rate limit", "resource exhausted")
+    )
+
+
+def _with_retries(fn, *args, **kwargs):
+    """Call ``fn`` with exponential-backoff retries on transient API errors."""
+
+    @retry(
+        reraise=True,
+        stop=stop_after_attempt(5),
+        wait=wait_exponential_jitter(initial=2.0, max=60.0),
+        retry=retry_if_exception(_should_retry),
+    )
+    def _run():
+        return fn(*args, **kwargs)
+
+    return _run()
+
+
+def create_research_agent(
+    model: str = DEFAULT_MODEL,
+    tools: ResearchTools | None = None,
+    library: PaperVectorStore | None = None,
+    arxiv: ArxivClient | None = None,
+):
+    """Build the LangChain agent bound to the six research tools."""
+    if tools is None:
+        tools = ResearchTools(
+            arxiv=arxiv or ArxivClient(),
+            library=library or PaperVectorStore(),
+        )
+    agent = create_agent(
+        model=model,
+        tools=build_tools(tools),
+        system_prompt=SYSTEM_PROMPT,
+    )
+    return agent, tools
+
+
+def _stage(on_stage, label: str) -> None:
+    if on_stage is not None:
+        on_stage(label)
+
+
+def _collect_prior_context(history: list[dict] | None) -> str:
+    """Gather tool-result context from prior conversation turns.
+
+    Histories that carry an explicit ``context`` key on each assistant message
+    contribute that tool-result context directly. As a fallback for histories
+    that only carry answer text, the References entries are kept, since they
+    are the only grounding a prior turn leaves behind.
+    """
+    if not history:
+        return ""
+    parts = []
+    for msg in history:
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("role") != "assistant":
+            continue
+        context = msg.get("context")
+        if isinstance(context, str) and context.strip():
+            parts.append(context.strip())
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            reference = REFERENCES_RE.search(content)
+            if reference:
+                for line in content[reference.start():].splitlines():
+                    line = line.strip()
+                    if line.startswith("["):
+                        parts.append(line)
+    return "\n\n".join(parts)
+
+
+def answer_query(
+    agent,
+    query: str,
+    judge_model: str = JUDGE_MODEL,
+    judge_runs: int = JUDGE_RUNS,
+    generator_model: str = DEFAULT_MODEL,
+    max_corrections: int = MAX_CORRECTIONS,
+    threshold: float = PASS_THRESHOLD,
+    history: list[dict] | None = None,
+    on_stage=None,
+    prior_context: str | None = None,
+) -> EvaluatedAnswer:
+    """Run a query end-to-end: agent answer, judge, optional self-correction.
+
+    ``history`` is prior role/content message pairs (chat memory) and ``on_stage``
+    is an optional callback used by UIs to show progress; both default to the
+    original single-turn, silent behaviour. ``prior_context`` is tool-result
+    context from earlier turns (for the judge); when omitted, it is derived
+    from the history as a fallback.
+    """
+    # Follow-up note: resolve references like 'the first paper' against the
+    # prior conversation rather than treating the query as a standalone question.
+    user_content = query
+    if history:
+        user_content = (
+            "[Follow-up question — resolve references like 'the first paper' "
+            "against the prior conversation.]\n\n" + query
+        )
+
+    _stage(on_stage, "Searching papers…")
+    t0 = time.perf_counter()
+    result = _with_retries(
+        agent.invoke,
+        {"messages": [*(history or []), {"role": "user", "content": user_content}]},
+        config={"recursion_limit": AGENT_RECURSION_LIMIT},
+    )
+    agent_elapsed = time.perf_counter() - t0
+
+    messages = list(result["messages"])
+    answer = message_text(messages[-1])
+
+    # Auto-fix comma-style citations before the judge ever sees them.
+    # The judge prompt asks for [1] style; [1, 2] is a trivially correctable
+    # structural issue that wastes a full rewrite round if left unfixed.
+    answer = fix_comma_citations(answer)
+
+    context = collect_context(result)
+    tool_calls = [
+        f"{getattr(m, 'name', 'tool')}: {str(getattr(m, 'content', ''))}"
+        for m in messages
+        if getattr(m, "type", "") == "tool"
+    ]
+
+    # Hard clamp: warn the user when the agent burned through its budget.
+    tool_count = len(tool_calls)
+    if tool_count >= MAX_DETAIL_TOOL_CALLS:
+        answer += (
+            f"\n\n[Note: the research agent used {tool_count} tool calls, "
+            "exceeding the detail budget. Some sources may not have been retrieved.]"
+        )
+
+    corrections = 0
+    if prior_context is None:
+        prior_context = _collect_prior_context(history)
+
+    timing: dict[str, float] = {"agent": agent_elapsed}
+
+    _stage(on_stage, "Scoring answer with the judge…")
+    t0 = time.perf_counter()
+    scores = judge_response(
+        query, answer, context, model_name=judge_model, runs=judge_runs,
+        prior_context=prior_context,
+    )
+    timing["judge"] = time.perf_counter() - t0
+
+    while not scores.passed and corrections < max_corrections:
+        # Check for trivial structural issues that don't need a full LLM rewrite.
+        if _citation_issue(answer) and COMMA_CITATION_RE.search(answer):
+            answer = fix_comma_citations(answer)
+            # Re-score immediately to see if it fixed the problem.
+            _stage(on_stage, "Re-scoring after automatic citation fix…")
+            t0 = time.perf_counter()
+            scores = judge_response(
+                query, answer, context, model_name=judge_model, runs=judge_runs,
+                prior_context=prior_context,
+            )
+            timing["judge"] = time.perf_counter() - t0
+            # If the automatic fix resolved the issue, treat it as a zero-cost correction.
+            if scores.passed:
+                break
+
+        corrections += 1
+        _stage(on_stage, "Rewriting answer from the judge's critique…")
+        t0 = time.perf_counter()
+        answer = revise_answer(query, answer, scores, context, model_name=generator_model)
+        rewrite_elapsed = time.perf_counter() - t0
+        _stage(on_stage, "Re-scoring the revised answer…")
+        t0 = time.perf_counter()
+        scores = judge_response(
+            query, answer, context, model_name=judge_model, runs=judge_runs,
+            prior_context=prior_context,
+        )
+        timing["judge"] = time.perf_counter() - t0
+        timing["rewrite"] = rewrite_elapsed
+
+    return EvaluatedAnswer(
+        query=query,
+        answer=answer,
+        scores=scores,
+        corrections=corrections,
+        retrieved_context=context,
+        tool_calls=tool_calls,
+        timing=timing,
+    )
+
+
+SAMPLE_QUERIES = (
+    "What are the main approaches to reinforcement learning for robotics?",
+    "Compare transformer-based models vs RNN-based models in NLP, focusing on efficiency and performance",
+    "Find papers that cite the original transformer paper and propose improvements to attention mechanisms",
+    "Who are the most influential authors in graph neural networks?",
+    "Explain how contrastive learning works in a simple way for beginners",
+)
+
+
+def main() -> None:
+    """Interactive-ish demo: run the sample queries and print evaluated answers."""
+    if not os.getenv("GOOGLE_API_KEY"):
+        raise RuntimeError("GOOGLE_API_KEY must be configured to run the agent demo.")
+    agent, _ = create_research_agent()
+    for query in SAMPLE_QUERIES:
+        print(f"\n{'=' * 72}\nUser: {query}\n{'-' * 72}")
+        evaluated = answer_query(agent, query)
+        print(evaluated.answer)
+        s = evaluated.scores
+        status = "PASS" if s.passed else "FLAGGED"
+        print(
+            f"\nJudge: correctness={s.correctness} faithfulness={s.faithfulness} "
+            f"relevance={s.relevance} citations={s.citation_accuracy} "
+            f"avg={s.average:.2f} -> {status} (corrections used: {evaluated.corrections})"
+        )
+        print(f"Judge critique: {s.critique}")
+
+
+if __name__ == "__main__":
+    main()

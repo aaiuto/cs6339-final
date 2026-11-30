@@ -1,0 +1,24 @@
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Virtual environments (any depth)
+env/
+venv/
+.venv/
+
+# Environment / secret files
+.env
+.env.*
+
+# Logs
+*.log
+
+# Generated research-assistant state: arXiv cache, downloaded PDFs, Chroma DB.
+# Recreated on demand; see README.md.
+data/
