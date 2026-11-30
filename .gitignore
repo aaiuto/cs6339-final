@@ -22,3 +22,9 @@ venv/
 # Generated research-assistant state: arXiv cache, downloaded PDFs, Chroma DB.
 # Recreated on demand; see README.md.
 data/
+
+# Planning documents and student reference material (not project functionality)
+proposal.md
+Academic-Research-Assistant-Proposal.docx
+EXPLAINER.md
+IDEA.md
