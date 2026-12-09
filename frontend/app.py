@@ -36,6 +36,7 @@ from agent import (  # noqa: E402
     create_research_agent,
     judge_response,
     parse_reference_map,
+    space_reference_entries,
 )
 from pdf_export import build_answer_pdf, pdf_filename_for  # noqa: E402
 
@@ -168,7 +169,7 @@ def _link_citations(text: str, id_map: dict[str, str]) -> str:
 
 
 def render_assistant_entry(index: int, entry: dict) -> None:
-    content = entry["content"]
+    content = space_reference_entries(entry["content"])
     # The References section is the only reliable place where [n] -> arXiv ID
     # is recorded, so the link map is parsed from it rather than from context.
     id_map = parse_reference_map(content)

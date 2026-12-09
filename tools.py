@@ -320,28 +320,54 @@ def build_tools(tools: ResearchTools) -> list:
         Use this FIRST for "most important / influential / foundational /
         landmark papers" questions and broad historical overviews. arXiv keyword
         relevance cannot rank papers by importance, but citation counts can.
-        Returns titles, authors, years, citation counts, and arXiv IDs when
-        available, sorted by citation count. Accepts a topic like "deep
-        learning" or "transformer attention".
+        Papers must match the topic in title or abstract, so off-topic
+        mega-cited works (frameworks, benchmarks) cannot crowd the list; for
+        niche topics with no title/abstract match the tool falls back to loose
+        relevance-ranked matches and labels them. Returns titles, authors,
+        years, citation counts, and arXiv IDs when available, sorted by
+        citation count. Accepts a topic like "deep learning" or "transformer
+        attention".
         """
         max_results = max(1, min(int(max_results), 25))
-        response, error = openalex_get(
-            OPENALEX_WORKS_URL,
+        base = {
+            "per-page": max_results,
+            "select": "title,publication_year,authorships,cited_by_count,ids",
+        }
+        attempts = (
+            # Relevance floor: rank citation-matched works on title/abstract.
+            # Plain search + citation sort lets papers that merely mention the
+            # topic (GPT-4, PyTorch, ImageNet) outrank every real paper on it.
             {
-                "search": topic,
-                "per-page": max_results,
-                "select": "title,publication_year,authorships,cited_by_count,ids",
+                **base,
+                "filter": f"title_and_abstract.search:{topic}",
                 "sort": "cited_by_count:desc",
             },
+            # Niche-topic fallback: loose match, relevance order, labeled below.
+            {**base, "search": topic},
         )
-        if error:
-            return error
-        if response.status_code != 200:
-            return f"OpenAlex search failed with HTTP {response.status_code}."
-        items = dedupe_with_ids(response.json().get("results", []))
+        items: list[dict] = []
+        fell_back = False
+        failure = ""
+        for params in attempts:
+            response, error = openalex_get(OPENALEX_WORKS_URL, params)
+            if error:
+                failure = error
+                continue
+            if response.status_code != 200:
+                failure = f"OpenAlex search failed with HTTP {response.status_code}."
+                continue
+            items = dedupe_with_ids(response.json().get("results", []))
+            if items:
+                fell_back = "search" in params
+                break
         if not items:
-            return f"OpenAlex found no highly cited works for: {topic}"
+            return failure or f"OpenAlex found no highly cited works for: {topic}"
         lines = [f"Most-cited papers for: {topic}"]
+        if fell_back:
+            lines.append(
+                "Note: no paper matched the topic in title or abstract; these are "
+                "the loosest relevance matches — verify each is actually on-topic."
+            )
         for index, item in enumerate(items, 1):
             title = item.get("title") or "Unknown title"
             authors = ", ".join(

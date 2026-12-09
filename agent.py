@@ -4,7 +4,7 @@ Pipeline per query:
   1. The research agent (LangChain ``create_agent``) answers using its tools:
      arXiv search, paper retrieval, PDF indexing, library search, and
      OpenAlex citation lookup. Its tool loop is capped.
-  2. A deterministic judge (temperature 0) scores the answer on four 0-5
+  2. A judge LLM scores the answer on four 0-5
      metrics (correctness, faithfulness, relevance, citation accuracy). One
      call is normally enough; a second call is only made when the score is
      close to the pass threshold, where judge noise could flip the decision.
@@ -69,11 +69,19 @@ Working strategy (be economical):
 5. When the question asks for SEVERAL papers with specific details (for example, "find papers that cite X and explain how each improves attention"), you may use up to {MAX_DETAIL_TOOL_CALLS} tool calls and index at most {MAX_DETAIL_PAPERS} citing papers. Prioritize the most relevant ones and list the rest from metadata only.
 6. Only if the first search returns nothing relevant, retry search_arxiv once with broader terms. Otherwise synthesize the answer from what you already retrieved.
 
+Answer style:
+- Match the register the query implies: "simply for a beginner" means plain language, defined terms, and minimal jargon; expert queries may use full technical vocabulary.
+
 Grounding rules (strict):
 - Every factual claim must come from retrieved results. Never invent papers, authors, dates, results, or DOIs.
 - Describe methods or results only for papers whose full text you actually retrieved; for papers known only from metadata, give the citation without inventing details.
+- Reference entries must copy title, authors, year, and identifier exactly from the tool results; never guess or infer metadata.
+- Never reproduce tool output, full abstracts, or retrieved text verbatim in your answer; synthesize concisely in your own words.
 - Cite sources inline with separate bracketed numbers, e.g. [1][3] (never [1, 3]), and end with a "References" section mapping each number to: authors (year). Title. arXiv ID or DOI.
-- If retrieval returns nothing relevant, say so plainly and suggest a narrower query.
+- Number your References consecutively from [1], in order of first citation; never reuse numbers from search results or tool output.
+- Every inline [n] must match the entry for the paper you just cited, and every paper you cite must appear in the list.
+- Give every claim-bearing sentence or bullet at least one inline citation.
+- If the requested paper does not exist or retrieval returns nothing relevant, say so plainly and suggest a narrower query; mention related papers only when they actually appear in the retrieved results with exact metadata.
 - Only answer academic CS/AI research questions; politely decline non-academic topics.
 """
 
@@ -112,7 +120,12 @@ Reviewer critique: {critique}
 
 Rules (strict):
 - Every factual claim must come from the source context. Never invent papers, authors, dates, results, or DOIs.
+- Never reproduce tool output, full abstracts, or retrieved text verbatim; synthesize in your own words.
 - Cite sources inline with separate bracketed numbers, e.g. [1][3] (never [1, 3]), and end with a "References" section mapping each number to: authors (year). Title. arXiv ID or DOI.
+- Number your References consecutively from [1], in order of first citation; never reuse numbers from search results or tool output.
+- Every inline [n] must match the entry for the paper you just cited, and every paper you cite must appear in the list.
+- Give every claim-bearing sentence or bullet at least one inline citation.
+- If the critique flags citation numbering, rebuild the References list starting at [1] in order of first citation and update every inline marker to match.
 - Remove any claim the context does not support rather than guessing.
 - Address every part of the original query; do not mention the critique or the review process in your answer.
 
@@ -124,31 +137,51 @@ Improved answer:
 
 INLINE_CITATION_RE = re.compile(r"\[\d+\]")
 COMMA_CITATION_RE = re.compile(r"\[\s*(\d+(?:\s*,\s*\d+)+)\s*\]")
+BULLET_LINE_RE = re.compile(r"^(?:[-*\u2022]|\d+[.)])\s+")
 REFERENCES_RE = re.compile(
     r"(?im)^[ \t]*(?:#{1,6}[ \t]*)?\*{0,2}references\*{0,2}[ \t]*:?"
 )
 
 
-def _uncited_blocks(body: str, min_chars: int = 60) -> list[str]:
-    """List claim-bearing body blocks that carry no inline citation.
+def _block_citation_stats(body: str, min_chars: int = 60) -> tuple[int, list[str]]:
+    """Count substantive body blocks and list the ones with no inline citation.
 
-    Blocks are paragraph/bullet groups separated by blank lines. Heading-only
-    blocks and short connective fragments (under ``min_chars``) are skipped.
+    Blocks are blank-line-separated paragraphs, except that each bullet or
+    numbered item starts its own block even without blank lines between items:
+    a cited bullet list must not merge into one block with an uncited lead-in
+    (or hide two uncited bullets inside a cited list). Heading-only blocks and
+    short connective fragments (under ``min_chars``) are skipped.
     """
+    eligible = 0
     uncited = []
-    for block in re.split(r"\n\s*\n", body):
-        lines = [line.strip() for line in block.splitlines() if line.strip()]
-        if not lines:
-            continue
-        if all(line.startswith("#") for line in lines):
-            continue  # headings are not claims
-        text = " ".join(lines)
-        text = re.sub(r"^[-*\u2022]\s+", "", text).strip()
-        if len(text) < min_chars:
-            continue
-        if not INLINE_CITATION_RE.search(text):
-            uncited.append(text[:80] + ("…" if len(text) > 80 else ""))
-    return uncited
+    for chunk in re.split(r"\n\s*\n", body):
+        sub_blocks: list[list[str]] = []
+        for line in chunk.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            if sub_blocks and BULLET_LINE_RE.match(line):
+                sub_blocks.append([line])
+            else:
+                if not sub_blocks:
+                    sub_blocks.append([])
+                sub_blocks[-1].append(line)
+        for lines in sub_blocks:
+            if all(item.startswith("#") for item in lines):
+                continue  # headings are not claims
+            text = " ".join(lines)
+            text = BULLET_LINE_RE.sub("", text, count=1).strip()
+            if len(text) < min_chars:
+                continue
+            eligible += 1
+            if not INLINE_CITATION_RE.search(text):
+                uncited.append(text[:80] + ("…" if len(text) > 80 else ""))
+    return eligible, uncited
+
+
+def _uncited_blocks(body: str, min_chars: int = 60) -> list[str]:
+    """List claim-bearing body blocks that carry no inline citation."""
+    return _block_citation_stats(body, min_chars)[1]
 
 
 def _citation_issue(answer: str) -> str:
@@ -162,9 +195,12 @@ def _citation_issue(answer: str) -> str:
         return "Inline citations use [1, 2] style; use separate [1][2] markers."
     if not INLINE_CITATION_RE.search(body):
         return "No bracketed inline citations were found before the References section."
-    uncited = _uncited_blocks(body)
-    if uncited:
-        return "Body content has no inline citation: " + " | ".join(uncited)
+    eligible, uncited = _block_citation_stats(body)
+    if uncited and 3 * len(uncited) > eligible:
+        return (
+            f"Inline citations are missing from too many body paragraphs "
+            f"({len(uncited)} of {eligible}): " + " | ".join(uncited)
+        )
     body_numbers = {int(n) for n in re.findall(r"\[(\d+)\]", body)}
     defined_numbers = {int(n) for n in re.findall(r"\[(\d+)\]", reference_text)}
     defined_numbers |= {int(n) for n in re.findall(r"(?m)^[ \t]*(\d+)\.", reference_text)}
@@ -215,6 +251,29 @@ def parse_reference_map(answer: str) -> dict[str, str]:
         if number and id_match:
             mapping[number] = id_match.group(1).rstrip(".")
     return mapping
+
+
+def space_reference_entries(content: str) -> str:
+    """Put each References entry on its own paragraph for markdown rendering.
+
+    Markdown joins single-newline lines into one flowing paragraph, so a
+    references list written as ``[1] A`` / ``[2] B`` on consecutive lines
+    renders as run-together prose. Inserting a blank line before each entry
+    (``[n]`` or ``n.`` form) restores one-line-per-reference display. The
+    function is idempotent and leaves answers without a References section
+    untouched.
+    """
+    reference = REFERENCES_RE.search(content)
+    if reference is None:
+        return content
+    head, tail = content[: reference.start()], content[reference.start():]
+    out: list[str] = []
+    for line in tail.splitlines():
+        stripped = line.strip()
+        if out and out[-1].strip() and re.match(r"^(?:\[\d+\]|\d+[.)])\s", stripped):
+            out.append("")
+        out.append(line)
+    return head + "\n".join(out)
 
 
 @dataclass
@@ -398,7 +457,7 @@ def judge_response(
     the judge alone tends to score that metric vacuously as 5/5.
     """
     judge = ChatGoogleGenerativeAI(
-        model=model_name.removeprefix("google_genai:"), temperature=0
+        model=model_name.removeprefix("google_genai:")
     )
     all_context = ""
     if prior_context:
@@ -470,7 +529,7 @@ def revise_answer(
     re-running the whole tool-using agent would cost several extra LLM calls.
     """
     model = ChatGoogleGenerativeAI(
-        model=model_name.removeprefix("google_genai:"), temperature=0
+        model=model_name.removeprefix("google_genai:")
     )
     prompt = REWRITE_PROMPT.format(
         query=query,
@@ -637,7 +696,7 @@ def answer_query(
         query, answer, context, model_name=judge_model, runs=judge_runs,
         prior_context=prior_context,
     )
-    timing["judge"] = time.perf_counter() - t0
+    timing["judge"] = timing.get("judge", 0.0) + (time.perf_counter() - t0)
 
     while not scores.passed and corrections < max_corrections:
         # Check for trivial structural issues that don't need a full LLM rewrite.
@@ -650,7 +709,7 @@ def answer_query(
                 query, answer, context, model_name=judge_model, runs=judge_runs,
                 prior_context=prior_context,
             )
-            timing["judge"] = time.perf_counter() - t0
+            timing["judge"] = timing.get("judge", 0.0) + (time.perf_counter() - t0)
             # If the automatic fix resolved the issue, treat it as a zero-cost correction.
             if scores.passed:
                 break
@@ -666,8 +725,10 @@ def answer_query(
             query, answer, context, model_name=judge_model, runs=judge_runs,
             prior_context=prior_context,
         )
-        timing["judge"] = time.perf_counter() - t0
+        timing["judge"] = timing.get("judge", 0.0) + (time.perf_counter() - t0)
         timing["rewrite"] = rewrite_elapsed
+
+    timing["total"] = sum(timing.values())
 
     return EvaluatedAnswer(
         query=query,

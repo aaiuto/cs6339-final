@@ -564,6 +564,53 @@ def test_lookup_citations_uses_openalex_offline(monkeypatch):
     assert "ids" in requests_made[1][1]["select"]
 
 
+def test_find_influential_papers_falls_back_to_loose_search(monkeypatch):
+    """Niche topic with no title/abstract match retries loosely and labels it."""
+    requests_made = []
+
+    class FakeResponse:
+        status_code = 200
+
+        def __init__(self, payload):
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    class FakeSession:
+        def __init__(self):
+            self.headers = {}
+
+        def get(self, url, params=None, timeout=None):
+            requests_made.append((url, params))
+            if "filter" in (params or {}):
+                return FakeResponse({"results": []})  # strict: no title/abstract match
+            return FakeResponse(
+                {
+                    "results": [
+                        {
+                            "title": "Some loosely related work",
+                            "publication_year": 2021,
+                            "cited_by_count": 42,
+                            "authorships": [],
+                            "ids": {},
+                        }
+                    ]
+                }
+            )
+
+    monkeypatch.setattr("tools.requests.Session", FakeSession)
+    find = build_tools(ResearchTools(arxiv=None, library=None))[5]
+
+    output = find("niche topic", max_results=5)
+
+    assert len(requests_made) == 2
+    assert "filter" in requests_made[0][1]
+    assert requests_made[1][1]["search"] == "niche topic"
+    assert "verify each is actually on-topic" in output
+    assert "Some loosely related work" in output
+
+
 def test_find_influential_papers_uses_openalex_offline(monkeypatch):
     requests_made = []
 
@@ -613,7 +660,8 @@ def test_find_influential_papers_uses_openalex_offline(monkeypatch):
     assert "Most-cited papers for: deep learning" in output
     assert "153,466 citations" in output
     assert "arXiv:1706.03762" in output
-    assert requests_made[0][1]["search"] == "deep learning"
+    assert len(requests_made) == 1  # strict attempt succeeded; no fallback needed
+    assert requests_made[0][1]["filter"] == "title_and_abstract.search:deep learning"
     assert requests_made[0][1]["sort"] == "cited_by_count:desc"
     assert requests_made[0][1]["per-page"] == 2
 
@@ -734,7 +782,7 @@ def test_judge_uses_one_deterministic_call_for_clear_score(monkeypatch):
     assert scores.average == 5
     assert scores.passed
     assert len(calls["prompts"]) == 1
-    assert calls["init"][0][1] == 0  # temperature
+    assert calls["init"][0][1] is None  # temperature intentionally unset; the model uses fixed sampling defaults
 
 
 def test_judge_caps_citations_when_answer_has_none(monkeypatch):
@@ -861,7 +909,7 @@ def test_revise_answer_uses_existing_context_in_one_call(monkeypatch):
     assert len(calls["prompts"]) == 1
     assert "Add citations" in calls["prompts"][0]
     assert "retrieved context" in calls["prompts"][0]
-    assert calls["init"][0][1] == 0
+    assert calls["init"][0][1] is None  # temperature intentionally unset; the model uses fixed sampling defaults
 
 
 def test_answer_query_caps_agent_and_uses_cheap_correction(monkeypatch):
@@ -897,6 +945,7 @@ def test_answer_query_caps_agent_and_uses_cheap_correction(monkeypatch):
     assert calls[0] == ("agent", {"recursion_limit": AGENT_RECURSION_LIMIT})
     assert [call[0] for call in calls] == ["agent", "judge", "revise", "judge"]
     assert result.answer == "better answer [1]"
+    assert "total" in result.timing  # regression: badge used to show "0.0s total"
     assert result.corrections == 1
     assert result.tool_calls == []
 
@@ -1040,3 +1089,142 @@ def test_judge_caps_citation_when_a_block_lacks_citations(monkeypatch):
     assert scores.citation_accuracy == CITATION_MISSING_CAP
     assert not scores.citations_present
     assert "skewed" in scores.critique
+
+
+def test_citation_coverage_is_density_based():
+    from agent import _citation_issue
+
+    # One uncited framing paragraph among several cited ones must not fail.
+    mostly_cited = (
+        "Intro paragraph that states a claim from the survey [1] and one from the benchmark [2].\n\n"
+        "The main approaches can be categorized across four dimensions: A, B, C, D.\n\n"
+        "Sim-to-real transfer is trained in simulation and then deployed to physical hardware [1].\n\n"
+        "Model-based methods learn dynamics before planning policies [2].\n\n"
+        "References\n"
+        "[1] A. Author (2020). Title. arXiv:2001.00001\n"
+        "[2] B. Author (2021). Title. arXiv:2101.00002"
+    )
+    assert _citation_issue(mostly_cited) == ""
+
+    # A wall of uncited prose must still fail: more than a third of blocks.
+    prose_wall = (
+        "Intro paragraph that states a claim from the survey [1] and cites it inline.\n\n"
+        "Uncited prose block number one that is definitely long enough to count here.\n\n"
+        "Uncited prose block number two that is definitely long enough to count here.\n\n"
+        "Uncited prose block number three that is definitely long enough to count here.\n\n"
+        "References\n"
+        "[1] A. Author (2020). Title. arXiv:2001.00001"
+    )
+    issue = _citation_issue(prose_wall)
+    assert "missing from too many body paragraphs" in issue
+    assert "(3 of 4)" in issue
+
+
+def test_citation_density_counts_list_items_separately():
+    from agent import _citation_issue
+
+    # Screenshot scenario: uncited intro lead-in plus three cited bullets on
+    # consecutive lines. Blank-line-only splitting merged the bullets into one
+    # block and scored "1 of 2" -> flagged. Per-item blocks: 1 of 4 passes.
+    bullets = (
+        "Several researchers stand out as influential figures in the development "
+        "and advancement of graph neural networks:\n"
+        "- **Thomas Kipf and Max Welling:** their graph convolutional network "
+        "paper is a foundational contribution [1].\n"
+        "- **Petar Velickovic and Yoshua Bengio:** their graph attention network "
+        "paper is also foundational [2].\n"
+        "- **William L. Hamilton:** his graph representation learning textbook "
+        "is a foundational reference [3].\n"
+        "\n"
+        "References\n"
+        "[1] A. Author (2016). GCN Paper. arXiv:1609.02907\n"
+        "[2] B. Author (2017). GAT Paper. arXiv:1710.10903\n"
+        "[3] C. Author (2020). Graph Representation Learning."
+    )
+    assert _citation_issue(bullets) == ""
+
+    # Granularity must not neuter the gate: three uncited items among cited
+    # content still exceed a third of blocks.
+    thin = (
+        "Lead-in sentence that introduces the list of researchers below.\n"
+        "- First bullet in the list carries an inline citation marker [1] here.\n"
+        "- Second bullet makes a factual claim but carries no citation markup.\n"
+        "- Third bullet also lacks any citation markers of any kind whatsoever.\n"
+        "\n"
+        "References\n"
+        "[1] A. Author (2016). Title. arXiv:1609.02907"
+    )
+    issue = _citation_issue(thin)
+    assert "missing from too many body paragraphs" in issue
+    assert "(3 of 4)" in issue
+
+
+def test_space_reference_entries_splits_flowing_references():
+    from agent import _citation_issue, parse_reference_map, space_reference_entries
+
+    flowing = (
+        "Intro claim with a citation [1].\n"
+        "\n"
+        "References\n"
+        "[1] A. Author (2020). Title. arXiv:2001.00001\n"
+        "[2] B. Author (2021). Title. arXiv:2101.00002"
+    )
+    spaced = space_reference_entries(flowing)
+    assert "arXiv:2001.00001\n\n[2] B. Author" in spaced
+    assert space_reference_entries(spaced) == spaced  # idempotent
+
+    # Parsing and the structural gate still work on the spaced form.
+    assert parse_reference_map(spaced) == {"1": "2001.00001", "2": "2101.00002"}
+    assert _citation_issue(spaced) == ""
+
+    # Numbered "n." entries are split too, and answers without a References
+    # section are untouched.
+    dotted = (
+        "Claim [1].\n\nReferences\n"
+        "1. A. Author (2020). arXiv:2001.00001\n"
+        "2. B. Author (2021). arXiv:2101.00002"
+    )
+    assert "arXiv:2001.00001\n\n2. B. Author" in space_reference_entries(dotted)
+    assert space_reference_entries("no references section here") == "no references section here"
+
+
+def test_bm25_index_rebuild_is_race_safe():
+    """Regression: parallel searches used to crash on the BM25 cache race.
+
+    Two threads could interleave so one published ``_bm25_docs`` before the
+    slow index build assigned ``_bm25_index``, and the other skipped the
+    rebuild and tripped the old assertion. The deterministic half reproduces
+    that exact window; the threaded half hammers it concurrently.
+    """
+    import threading
+
+    from vector_store import PaperVectorStore
+
+    store = PaperVectorStore.__new__(PaperVectorStore)
+    store._bm25_lock = threading.Lock()
+    store._bm25_index = None
+    docs = [
+        "hybrid retrieval combines dense embeddings with sparse bm25 ranks",
+        "the quick brown fox jumps over the lazy dog near the river bank",
+    ] * 8
+
+    # Exact old race window: docs published, index still missing.
+    store._bm25_docs = list(docs)
+    assert store._ensure_bm25_index(docs) is not None
+
+    errors = []
+
+    def worker():
+        try:
+            for _ in range(40):
+                store._bm25_index = None  # worst case: invalidate without lock
+                store._ensure_bm25_index(docs)
+        except Exception as exc:  # pragma: no cover - failure path
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert not errors

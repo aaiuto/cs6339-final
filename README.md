@@ -22,9 +22,9 @@ Research agent (LangChain create_agent, Gemini)
 Answer with [n] inline citations + References section
    │
    ▼
-Judge model (temperature 0, 1 call; a 2nd only if the score is near 3.5)
+Judge model (1 call; a 2nd only if the score is near 3.5)
    scores: correctness / faithfulness / relevance / citation_accuracy (0–5)
-   │  no [n] in body / References / comma-style [1, 2] → citation score capped at 1
+   │  no [n] in body / References / comma-style [1, 2] / >1/3 of paragraphs uncited → citation score capped at 1
    │  avg < 3.5, any metric < 3, or flagged → one grounded rewrite from critique + context, re-score once
    ▼
 EvaluatedAnswer (answer + scores + tool-call log)
@@ -38,7 +38,7 @@ EvaluatedAnswer (answer + scores + tool-call log)
 | `pdf_extract.py` | pypdf text extraction + heading-aware chunking with overlap |
 | `vector_store.py` | Chroma persistence, MiniLM-L6-v2 embeddings, hybrid semantic + BM25 search fused by reciprocal rank fusion; per-paper cap (default 3 chunks, backfilled to k) so one verbose paper cannot own the whole context |
 | `tools.py` | The six agent tool callables (OpenAlex powers citation lookup and influence ranking, both returning arXiv IDs; arXiv DOIs are registered with DataCite, not Crossref) |
-| `agent.py` | Agent construction (capped tool loop), deterministic judge with threshold-aware recheck, single-call self-correction, demo |
+| `agent.py` | Agent construction (capped tool loop), judge with threshold-aware recheck, single-call self-correction, demo |
 | `frontend/app.py` | Streamlit chat UI: session chat memory, progress stages, judge scores/critique/retrieval trace, per-answer re-evaluation, per-answer PDF export |
 | `pdf_export.py` | Renders the agent's answer (+ References) as a printable PDF with reportlab; per-answer download button in the UI |
 | `test_agent.py` | Unit + live tests for every layer |
@@ -238,7 +238,7 @@ External APIs, libraries, and references used to build this project:
   503-retry backoff) took ~8 minutes per query in earlier testing. The current
   version caps the agent at ~3 tool calls (~6 for detail questions; prompt-level
   soft caps, with a LangGraph recursion limit of 30 as a safety net), judges in
-  one deterministic call (a second only when the score is within 0.5 of the 3.5
+  one call (a second only when the score is within 0.5 of the 3.5
   threshold), and handles low scores with a single grounded rewrite instead of
   a second tool-using agent run. Benchmarked on 7 scenarios (5 literature + 2
   red-team) with Gemini-3.5-flash-lite:

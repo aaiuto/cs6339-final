@@ -13,6 +13,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from pathlib import Path
+import threading
 
 from chromadb import PersistentClient
 from rank_bm25 import BM25Okapi
@@ -68,8 +69,11 @@ class PaperVectorStore:
         self._collection = self._client.get_or_create_collection("papers")
         self._embedder = SentenceTransformer(model_name)
         # BM25 index is rebuilt lazily on first search and cached thereafter.
+        # Tool calls run in parallel threads, so cache invalidation and rebuild
+        # are lock-protected against concurrent searches.
+        self._bm25_lock = threading.Lock()
         self._bm25_index: BM25Okapi | None = None
-        self._bm25_docs: list[list[str]] | None = None
+        self._bm25_docs: list[str] | None = None
 
     @property
     def chunk_count(self) -> int:
@@ -109,8 +113,9 @@ class PaperVectorStore:
             metadatas=[{**metadata, "section": chunk.section} for chunk in chunks],
         )
         # Invalidate cached BM25 index so the new paper is included.
-        self._bm25_index = None
-        self._bm25_docs = None
+        with self._bm25_lock:
+            self._bm25_index = None
+            self._bm25_docs = None
         return len(chunks)
 
     def search(
@@ -157,12 +162,19 @@ class PaperVectorStore:
         return self._cap_per_paper(ranked, max(1, k), max_per_paper)
 
     def _ensure_bm25_index(self, documents: list[str]) -> BM25Okapi:
-        """Build and cache the BM25 index if it is stale or absent."""
-        if self._bm25_docs != documents:
-            self._bm25_docs = list(documents)
-            self._bm25_index = BM25Okapi([tokenize(d) for d in documents])
-        assert self._bm25_index is not None
-        return self._bm25_index
+        """Build and cache the BM25 index if it is stale or absent.
+
+        The whole check-and-build runs under ``_bm25_lock``: tool calls execute
+        in parallel threads, and without the lock one thread could publish the
+        new ``_bm25_docs`` while another was still inside the slow BM25 build,
+        so the second thread would skip the rebuild and find no index.
+        """
+        with self._bm25_lock:
+            if self._bm25_index is None or self._bm25_docs != documents:
+                index = BM25Okapi([tokenize(d) for d in documents])
+                self._bm25_index = index
+                self._bm25_docs = list(documents)
+            return self._bm25_index
 
     def _bm25_ranks(self, query: str, documents: list[str]) -> dict[int, float]:
         """Return BM25 scores, using the cached index when possible."""
