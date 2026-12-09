@@ -43,24 +43,65 @@ EvaluatedAnswer (answer + scores + tool-call log)
 | `pdf_export.py` | Renders the agent's answer (+ References) as a printable PDF with reportlab; per-answer download button in the UI |
 | `test_agent.py` | Unit + live tests for every layer |
 | `test_scenarios.py` | 5 literature scenarios + 2 red-team scenarios, end-to-end, asserting avg judge score ≥ 3.5 |
+| `test_pdf_export.py` | Offline tests for the PDF export: answer + References rendering, flagged-score marking, filename slugs |
 
 ## Setup
+
+**Python 3.12 is required.** The pinned dependencies are tested on 3.12:
+older interpreters (3.9, 3.10) reject packages such as `streamlit==1.67.0`
+(requires Python 3.11 or newer), and brand-new ones (3.14) may not have
+prebuilt wheels for everything yet. The recommended setup below uses
+[uv](https://docs.astral.sh/uv/), which downloads and pins the correct
+interpreter automatically (the `.python-version` file in the repo root names
+it), so you do not need a matching Python preinstalled.
 
 All commands below assume you are in the repo root (the folder containing
 `agent.py`, `frontend/`, `requirements.txt`, etc.).
 
+### Recommended: uv
+
 ```bash
-# Create and activate a virtual environment
-python3 -m venv .venv
+# One-time install of uv, if you do not have it already
+# (see https://docs.astral.sh/uv/getting-started/installation/, or: brew install uv)
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# Create .venv with Python 3.12 and install the dependencies into it.
+# NOTE: uv venvs deliberately contain no pip — use `uv pip`, never bare `pip`.
+uv venv
+uv pip install -r requirements.txt
+
+# Activate the environment when running commands directly (optional)
 source .venv/bin/activate
+```
 
-# Install dependencies
+Verify the environment before running anything:
+
+```bash
+python --version   # must print Python 3.12.x
+which python       # must point inside this repo's .venv/bin
+```
+
+### Alternative: classic venv + pip
+
+Only if you already have a real Python 3.12 on your machine — check first
+with `python3.12 --version`, because a plain `python3` on your PATH may be
+an older system interpreter:
+
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+python --version   # must print 3.12.x before installing anything
 pip install -r requirements.txt
+```
 
-# Create a .env file in the repo root (gitignored):
-#   GOOGLE_API_KEY=your-key-here
-#   OPENALEX_MAILTO=you@example.edu   # optional: OpenAlex polite pool
-#   JUDGE_MODEL=google_genai:gemini-3.5-flash-lite   # optional: override judge model
+### Configuration
+
+Create a `.env` file in the repo root (gitignored):
+
+```bash
+GOOGLE_API_KEY=your-key-here
+OPENALEX_MAILTO=you@example.edu                 # optional: OpenAlex polite pool
+JUDGE_MODEL=google_genai:gemini-3.5-flash-lite  # optional: override judge model
 ```
 
 The `GOOGLE_API_KEY` is required for the agent, judge, and demo. Get one from
@@ -68,18 +109,38 @@ the [Google AI Studio](https://aistudio.google.com/apikey).
 
 ## Running
 
+All commands assume the Setup virtual environment is active, you are in the
+repo root, and `.env` holds your `GOOGLE_API_KEY` (every command except the
+offline tests). They are **alternatives, not sequential steps**, and each one
+runs in the foreground: it owns its terminal window until you press Ctrl+C.
+Open a new terminal window for each command you want to run alongside another.
+
+**Chat UI** — the main entry point. It runs the full pipeline in-process, so
+there is no separate backend or server to start:
+
 ```bash
-# Start the chat UI, then open http://localhost:8501
 streamlit run frontend/app.py
+```
 
-# Full demo: the 5 sample queries, each judged once (twice if borderline) and corrected if needed
+Then open http://localhost:8501 (Streamlit prints the URL in the terminal as
+well). Press Ctrl+C to stop. See [Chat interface](#chat-interface) for
+first-load timing and process cleanup details.
+
+**Terminal demo** — no browser needed. Runs the five sample queries
+end-to-end and prints each answer with its judge scores:
+
+```bash
 python3 agent.py
+```
 
-# Offline tests only (no network / API key required)
-pytest test_agent.py -m "not live"
+**Tests**:
 
-# Everything (live tests hit arXiv, OpenAlex, and the LLM)
-pytest test_agent.py
+```bash
+# Offline tests only (no network / API key required) — same set CI runs
+pytest test_agent.py test_pdf_export.py -m "not live"
+
+# Everything: offline + live (live tests hit arXiv, OpenAlex, and the LLM)
+pytest
 
 # The five literature scenarios + two red-team scenarios, end-to-end
 pytest test_scenarios.py -m live
@@ -97,7 +158,7 @@ To open the chat UI:
    message instead of the chat box.
 4. On first load the embedding model is downloaded and the paper library is
    prepared, so allow a few seconds before the chat input appears.
-5. Press **Ctrl+C** in the terminal to stop the server. Closing the browser
+5. Press **Ctrl+C** in the terminal to stop Streamlit. Closing the browser
    tab alone does **not** stop it — the process keeps listening on port 8501
    until you interrupt it. If you closed that terminal, find the process with
    `lsof -i :8501` and stop it with `kill <PID>`. There is no separate backend
@@ -122,6 +183,32 @@ To open the chat UI:
 Cached state lives in `data/` (arXiv response cache, downloaded PDFs, Chroma
 collection). Delete it to start fresh; the embedding model is pulled
 from the Hugging Face cache on first use.
+
+## Troubleshooting
+
+**`No matching distribution found for streamlit==1.67.0`** (often with
+`Ignored ... versions that require a different Python`): the `pip` you used
+belongs to an older system Python (3.9/3.10) rather than the project's 3.12
+environment. This happens silently with a `uv`-created venv, because those
+venvs contain no pip of their own and a bare `pip install` falls through to
+whatever pip is on your PATH. Check `python --version` (must be 3.12.x) and
+`which python` / `which pip` (must be inside `.venv/bin`); then recreate the
+environment with `uv venv` + `uv pip install -r requirements.txt`, or rebuild
+it from a 3.12 interpreter as shown in Setup.
+
+**The activated venv reports the wrong Python version**: the venv was created
+by a different interpreter, or two `venv` runs were merged into one
+directory. Delete it (`rm -rf .venv`) and recreate it cleanly; with
+`.python-version` pinned, plain `uv venv` always selects 3.12.
+
+**Setup or first run is very slow on a network drive**: running the repo from
+a mounted share (`/Volumes/...` over SMB) works, but dependency installs and
+the first embedding-model/PDF downloads are much slower than on local disk.
+Prefer a local clone when you can; otherwise expect the first install to
+take a while.
+
+**`command not found: uv`**: install uv (see Setup) and restart the terminal
+so the updated PATH takes effect.
 
 ## Resources
 
@@ -166,7 +253,7 @@ External APIs, libraries, and references used to build this project:
   | Hallucination trap | 17.7s | 0.9s | 3.3s | 24.1s |
   | Off-scope (stocks) | 4.5s | 3.8s | 2.4s | 20.5s |
 
-  Median total: **15.6s** — comfortably within the 30-second target. Agent time
+  Median total: **17.0s** — comfortably within the 30-second target. Agent time
   dominates (arXiv throttling + embedding model); the judge is fast (1–4s).
   LLM call caching, batched
   evaluation, and a faster model remain possible next steps.
