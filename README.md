@@ -123,6 +123,28 @@ Cached state lives in `data/` (arXiv response cache, downloaded PDFs, Chroma
 collection). Delete it to start fresh; the embedding model is pulled
 from the Hugging Face cache on first use.
 
+## Resources
+
+External APIs, libraries, and references used to build this project:
+
+**APIs & data sources**
+- [arXiv Atom API](https://info.arxiv.org/help/api/) — paper search, metadata, and PDF download
+- [OpenAlex API](https://docs.openalex.org/) — citation lookup and influence ranking (no key required)
+- [Google AI Studio](https://aistudio.google.com/apikey) — Gemini API key for the agent and judge models
+
+**Core libraries**
+- [LangChain](https://python.langchain.com/docs/) / [LangGraph](https://langchain-ai.github.io/langgraph/) — agent construction and tool-calling loop
+- [Chroma](https://docs.trychroma.com/) — persistent vector store for the paper library
+- [sentence-transformers](https://www.sbert.net/) — MiniLM-L6-v2 embeddings for semantic search
+- [rank-bm25](https://pypi.org/project/rank-bm25/) — BM25 lexical search, fused with vector results via reciprocal rank fusion
+- [Streamlit](https://docs.streamlit.io/) — chat UI
+- [reportlab](https://docs.reportlab.com/) — PDF export of answers
+- [pypdf](https://pypdf.readthedocs.io/) — PDF text extraction
+
+**Models**
+- [MiniLM-L6-v2](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2) — embedding model (Hugging Face)
+- Gemini (via Google AI Studio) — agent and judge LLM
+
 ## Known limitations / next steps
 
 - Latency: the original pipeline (uncapped tool rounds + 3 judge calls, plus
