@@ -37,9 +37,6 @@ HISTORICAL_TOPIC_RE = re.compile(
 LONG_WINDOW_RE = re.compile(r"(?i)\b(?:last|past|over|across)\s+(\d+)\s+years?\b")
 DEFAULT_PDF_DIR = Path(__file__).with_name("data") / "pdfs"
 
-# Guardrail: only CS/AI topics are in scope for the literature library.
-ACADEMIC_CATEGORY_DEFAULTS = ["cs.AI", "cs.LG", "cs.CL"]
-
 
 @dataclass
 class ResearchTools:

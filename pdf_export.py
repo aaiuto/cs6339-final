@@ -28,7 +28,6 @@ from reportlab.platypus import (
 NAVY = HexColor("#1b3a5c")
 GOLD = HexColor("#c9a227")
 GRAY = HexColor("#5b6770")
-LIGHT = HexColor("#eef1f5")
 
 REFERENCES_RE = re.compile(
     r"(?im)^[ \t]*(?:#{1,6}[ \t]*)?\*{0,2}references\*{0,2}[ \t]*:?"

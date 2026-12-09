@@ -5,14 +5,13 @@ the hybrid vector store, and tool formatting. Live tests are marked ``live``
 and require network access plus a GOOGLE_API_KEY for the end-to-end agent
 test; run them explicitly:
 
-    pytest final/test_agent.py -m "not live"     # offline only
-    pytest final/test_agent.py                   # everything
-    pytest final/test_agent.py -m live           # live only
+    pytest test_agent.py -m "not live"     # offline only
+    pytest test_agent.py                   # everything
+    pytest test_agent.py -m live           # live only
 """
 
 from __future__ import annotations
 
-import os
 import re
 from datetime import date
 

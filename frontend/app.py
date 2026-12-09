@@ -1,8 +1,8 @@
 """Streamlit chat front end for the Academic Research Assistant.
 
-Run from the course folder:
+Run from the repo root:
 
-    streamlit run final/frontend/app.py
+    streamlit run frontend/app.py
 
 Each question is answered by the full backend pipeline (tool-using agent,
 judge scoring, optional self-correction). Answers show their judge scores,
@@ -18,14 +18,13 @@ import sys
 from pathlib import Path
 
 FINAL_DIR = Path(__file__).resolve().parents[1]
-COURSE_ROOT = FINAL_DIR.parent
 sys.path.insert(0, str(FINAL_DIR))
 
 from dotenv import load_dotenv  # noqa: E402
 
-# The course folder's .env holds GOOGLE_API_KEY; load it explicitly so the app
+# The repo root's .env holds GOOGLE_API_KEY; load it explicitly so the app
 # works no matter which directory Streamlit was started from.
-load_dotenv(COURSE_ROOT / ".env")
+load_dotenv(FINAL_DIR / ".env")
 
 import streamlit as st  # noqa: E402
 
@@ -234,7 +233,7 @@ def run_query(query: str) -> None:
         with st.chat_message("assistant"):
             st.error(
                 "GOOGLE_API_KEY is not configured. Add it to the .env file in the "
-                "course folder and reload the page."
+                "repo root and reload the page."
             )
         return
 
