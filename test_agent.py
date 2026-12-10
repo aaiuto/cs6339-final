@@ -31,6 +31,8 @@ from agent import (
     create_research_agent,
     judge_response,
     fix_comma_citations,
+    renumber_citations,
+    _citation_issue,
     message_text,
     revise_answer,
 )
@@ -673,6 +675,107 @@ def test_system_prompt_permits_multi_paper_detail_budget():
     assert "older papers and labels them" in SYSTEM_PROMPT
     assert "find_influential_papers(topic) FIRST" in SYSTEM_PROMPT
     assert "include_older=True on the first arXiv search" in SYSTEM_PROMPT
+
+
+def test_prompts_forbid_uncited_reference_padding():
+    from agent import REWRITE_PROMPT
+
+    rule = "never pad the list with retrieved papers you did not cite"
+    assert rule in SYSTEM_PROMPT
+    assert rule in REWRITE_PROMPT
+
+
+# ---------------------------------------------------------------------------
+# Deterministic citation renumbering (tool-number leakage repair)
+# ---------------------------------------------------------------------------
+
+LEAKED_NUMBER_ANSWER = (
+    "Contrastive learning trains encoders with a contrastive loss [7]. "
+    "Augmentations create positive views of the same image [7].\n\n"
+    "References\n\n[7] Ting Chen, Simon Kornblith, Mohammad Norouzi, Geoffrey E. Hinton "
+    "(2020). A Simple Framework for Contrastive Learning of Visual Representations. "
+    "arXiv:2002.05709\n"
+)
+
+
+def test_renumber_maps_leaked_tool_number_to_one():
+    fixed = renumber_citations(LEAKED_NUMBER_ANSWER)
+    assert "[7]" not in fixed
+    assert fixed.startswith(
+        "Contrastive learning trains encoders with a contrastive loss [1]."
+    )
+    assert "[1] Ting Chen" in fixed
+    assert _citation_issue(fixed) == ""
+
+
+def test_renumber_repairs_unnumbered_single_entry():
+    answer = (
+        "A claim about SimCLR [7].\n\n"
+        "References\n\n"
+        "Ting Chen et al. (2020). A Simple Framework for Contrastive Learning of "
+        "Visual Representations. arXiv:2002.05709\n"
+    )
+    fixed = renumber_citations(answer)
+    assert "[1] Ting Chen" in fixed
+    assert _citation_issue(fixed) == ""
+
+
+def test_renumber_is_a_noop_when_already_consecutive():
+    answer = (
+        "Claim one [1]. Claim two [2]. Again [1].\n\n"
+        "References\n\n[1] A (2020). One. arXiv:1\n[2] B (2021). Two. arXiv:2\n"
+    )
+    assert renumber_citations(answer) == answer
+
+
+def test_renumber_repairs_gapped_list_in_first_citation_order():
+    answer = (
+        "Uses four [4] first. Then one [1]. Then two [2].\n\n"
+        "References\n\n[1] A (2020). One. arXiv:1\n"
+        "[2] B (2021). Two. arXiv:2\n"
+        "[4] D (2023). Four. arXiv:4\n"
+    )
+    fixed = renumber_citations(answer)
+    assert "Uses four [1] first. Then one [2]. Then two [3]." in fixed
+    assert fixed.index("[1] D (2023)") < fixed.index("[2] A (2020)")
+    assert _citation_issue(fixed) == ""
+
+
+def test_renumber_preserves_dot_style_entries():
+    answer = (
+        "A claim [9].\n\n"
+        "References\n\n"
+        "9. Ting Chen et al. (2020). A Simple Framework. arXiv:2002.05709\n"
+    )
+    fixed = renumber_citations(answer)
+    assert "1. Ting Chen" in fixed
+    assert _citation_issue(fixed) == ""
+
+
+def test_renumber_bails_on_uncited_padding():
+    answer = (
+        "Cites one [1] and three [3].\n\n"
+        "References\n\n[1] A (2020). One. arXiv:1\n"
+        "[2] B (2021). Two. arXiv:2\n"
+        "[3] C (2022). Three. arXiv:3\n"
+    )
+    assert renumber_citations(answer) == answer
+
+
+def test_renumber_bails_on_multi_orphan_markers():
+    answer = (
+        "Cites seven [7] and three [3].\n\n"
+        "References\n\n[1] A (2020). One. arXiv:1\n"
+    )
+    assert renumber_citations(answer) == answer
+
+
+def test_renumber_bails_when_single_entry_but_two_markers():
+    answer = (
+        "Cites seven [7] and three [3].\n\n"
+        "References\n\nTing Chen et al. (2020). One. arXiv:1\n"
+    )
+    assert renumber_citations(answer) == answer
 
 
 @pytest.mark.live

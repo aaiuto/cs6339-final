@@ -79,7 +79,7 @@ Grounding rules (strict):
 - Never reproduce tool output, full abstracts, or retrieved text verbatim in your answer; synthesize concisely in your own words.
 - Cite sources inline with separate bracketed numbers, e.g. [1][3] (never [1, 3]), and end with a "References" section mapping each number to: authors (year). Title. arXiv ID or DOI.
 - Number your References consecutively from [1], in order of first citation; never reuse numbers from search results or tool output.
-- Every inline [n] must match the entry for the paper you just cited, and every paper you cite must appear in the list.
+- Every inline [n] must match the entry for the paper you just cited, and every paper you cite must appear in the list. Conversely, never pad the list with retrieved papers you did not cite: include only references the body actually uses.
 - Give every claim-bearing sentence or bullet at least one inline citation.
 - If the requested paper does not exist or retrieval returns nothing relevant, say so plainly and suggest a narrower query; mention related papers only when they actually appear in the retrieved results with exact metadata.
 - Only answer academic CS/AI research questions; politely decline non-academic topics.
@@ -123,7 +123,7 @@ Rules (strict):
 - Never reproduce tool output, full abstracts, or retrieved text verbatim; synthesize in your own words.
 - Cite sources inline with separate bracketed numbers, e.g. [1][3] (never [1, 3]), and end with a "References" section mapping each number to: authors (year). Title. arXiv ID or DOI.
 - Number your References consecutively from [1], in order of first citation; never reuse numbers from search results or tool output.
-- Every inline [n] must match the entry for the paper you just cited, and every paper you cite must appear in the list.
+- Every inline [n] must match the entry for the paper you just cited, and every paper you cite must appear in the list. Conversely, never pad the list with retrieved papers you did not cite: include only references the body actually uses.
 - Give every claim-bearing sentence or bullet at least one inline citation.
 - If the critique flags citation numbering, rebuild the References list starting at [1] in order of first citation and update every inline marker to match.
 - Remove any claim the context does not support rather than guessing.
@@ -218,6 +218,91 @@ def fix_comma_citations(answer: str) -> str:
         nums = match.group(1).replace(" ", "").split(",")
         return "".join(f"[{n}]" for n in nums)
     return COMMA_CITATION_RE.sub(_replace, answer)
+
+
+ENTRY_NUMBER_RE = re.compile(r"(?m)^[ \t]*(?:\[(\d+)\]|(\d+)\.)")
+
+
+def _set_entry_number(entry: str, new_num: int) -> str:
+    """Replace the leading number of a reference entry, preserving its style."""
+    m = re.match(r"([ \t]*)\[(\d+)\]", entry)
+    if m:
+        return f"{m.group(1)}[{new_num}]" + entry[m.end():]
+    m = re.match(r"([ \t]*)(\d+)\.", entry)
+    if m:
+        return f"{m.group(1)}{new_num}." + entry[m.end():]
+    return f"[{new_num}] " + entry.lstrip()
+
+
+def renumber_citations(answer: str) -> str:
+    """Renumber References consecutively from [1], in order of first citation.
+
+    Deterministic repair for the numbering defects the LLM rewriter cannot be
+    trusted with: search-tool result numbers leaked into inline markers (the
+    body cites [7] while the list holds one entry) and lists that are gapped
+    or start above [1]. Remapping is only applied when it cannot create a
+    wrong citation: every listed entry is cited, or the list holds exactly one
+    entry and the body uses exactly one marker, which can only denote it.
+    Padding (uncited entries) and multi-candidate orphan markers are left
+    untouched: the gate reports them, and removal is a separate concern.
+    Answers already numbered [1..k] in citation order come back unchanged.
+    """
+    reference = REFERENCES_RE.search(answer)
+    if reference is None:
+        return answer
+    body = answer[: reference.start()]
+    ref_section = answer[reference.start():]
+
+    cited_order: list[int] = []
+    for m in re.finditer(r"\[(\d+)\]", body):
+        n = int(m.group(1))
+        if n not in cited_order:
+            cited_order.append(n)
+    if not cited_order:
+        return answer
+
+    starts = list(ENTRY_NUMBER_RE.finditer(ref_section))
+    if not starts:
+        # No numbered entries: a lone unnumbered entry can still be repaired
+        # when the body uses exactly one marker, which can only denote it.
+        heading_len = reference.end() - reference.start()
+        i = heading_len
+        while i < len(ref_section) and ref_section[i].isspace():
+            i += 1
+        content = ref_section[i:]
+        if len(cited_order) != 1 or not content.strip() or re.search(r"\n[ \t]*\n", content):
+            return answer
+        new_body = re.sub(r"\[(\d+)\]", "[1]", body)
+        return new_body + ref_section[:i] + "[1] " + content
+
+    entries: list[tuple[int, str]] = []
+    for i, m in enumerate(starts):
+        end = starts[i + 1].start() if i + 1 < len(starts) else len(ref_section)
+        entries.append((int(m.group(1) or m.group(2)), ref_section[m.start():end]))
+
+    if len(entries) == 1 and len(cited_order) == 1:
+        # Single entry, single marker: the marker can only mean that entry.
+        block = entries[0][1]
+        content = block.rstrip()
+        new_body = re.sub(r"\[(\d+)\]", "[1]", body)
+        return (
+            new_body
+            + ref_section[: starts[0].start()]
+            + _set_entry_number(content, 1)
+            + block[len(content):]
+        )
+
+    defined = {num for num, _ in entries}
+    if not (set(cited_order) == defined and len(cited_order) == len(defined)):
+        return answer  # padding or unrepairable orphans: leave for the gate
+    # Every listed entry is cited: remap consecutively, in order of first citation.
+    mapping = {old: new for new, old in enumerate(cited_order, start=1)}
+    new_body = re.sub(r"\[(\d+)\]", lambda m: f"[{mapping[int(m.group(1))]}]", body)
+    rebuilt = ref_section[: starts[0].start()]
+    for num, block in sorted(entries, key=lambda eb: mapping[eb[0]]):
+        content = block.rstrip()
+        rebuilt += _set_entry_number(content, mapping[num]) + block[len(content):]
+    return new_body + rebuilt
 
 
 def _has_required_citations(answer: str) -> bool:
@@ -668,6 +753,10 @@ def answer_query(
     # The judge prompt asks for [1] style; [1, 2] is a trivially correctable
     # structural issue that wastes a full rewrite round if left unfixed.
     answer = fix_comma_citations(answer)
+    # Same treatment for numbering: models leak search-tool result numbers
+    # ([7]) into markers and the LLM rewriter cannot be trusted to renumber,
+    # so repair consecutiveness deterministically before scoring.
+    answer = renumber_citations(answer)
 
     context = collect_context(result)
     tool_calls = [
@@ -718,6 +807,10 @@ def answer_query(
         _stage(on_stage, "Rewriting answer from the judge's critique…")
         t0 = time.perf_counter()
         answer = revise_answer(query, answer, scores, context, model_name=generator_model)
+        # Re-normalize the rewrite: addressing one critique point can
+        # reintroduce comma citations or leaked tool numbers, and the rescore
+        # must see the same deterministic guarantees as the first draft.
+        answer = renumber_citations(fix_comma_citations(answer))
         rewrite_elapsed = time.perf_counter() - t0
         _stage(on_stage, "Re-scoring the revised answer…")
         t0 = time.perf_counter()
