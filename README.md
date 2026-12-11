@@ -65,15 +65,12 @@ All commands below assume you are in the repo root (the folder containing
 # (see https://docs.astral.sh/uv/getting-started/installation/, or: brew install uv)
 curl -LsSf https://astral.sh/uv/install.sh | sh
 
-# Create .venv with Python 3.12 and install the dependencies into it.
-# NOTE: uv venvs deliberately contain no pip — use `uv pip`, never bare `pip`.
+# Create .venv with Python 3.12, activate it, then install into it — activating
+# first removes all ambiguity about where packages land. NOTE: uv venvs
+# deliberately contain no pip — use `uv pip`, never bare `pip`.
 uv venv
-uv pip install -r requirements.txt
-
-# Activate the environment — required for the checks below and every command
-# in Running. (`uv pip install` works without it; alternatively prefix any
-# command with `uv run`, e.g. `uv run streamlit run frontend/app.py`.)
 source .venv/bin/activate
+uv pip install -r requirements.txt   # every dependency version-pinned
 ```
 
 Verify the environment before running anything:
@@ -81,7 +78,13 @@ Verify the environment before running anything:
 ```bash
 python --version   # must print Python 3.12.x
 which python       # must point inside this repo's .venv/bin
+which streamlit    # must point inside .venv/bin — proves the install landed here
 ```
+
+After activation your prompt shows a `(.venv)` prefix, and bare commands like
+`streamlit` resolve only while it is active. Activation is per terminal window:
+a new window starts unactivated. To skip activation entirely, prefix any
+command with `uv run`, e.g. `uv run streamlit run frontend/app.py`.
 
 ### Alternative: classic venv + pip
 
