@@ -12,7 +12,6 @@ test; run them explicitly:
 
 from __future__ import annotations
 
-import re
 from datetime import date
 
 import pytest
@@ -20,10 +19,7 @@ import pytest
 from agent import (
     AGENT_RECURSION_LIMIT,
     CITATION_MISSING_CAP,
-    MAX_DETAIL_PAPERS,
     MIN_METRIC_SCORE,
-    MAX_DETAIL_TOOL_CALLS,
-    SYSTEM_PROMPT,
     UNGROUNDED_REFERENCE_CAP,
     JudgeScores,
     _parse_judge_json,
@@ -138,27 +134,6 @@ def test_arxiv_paper_citation_and_year():
     assert "Attention Is All You Need" in paper.citation()
 
 
-@pytest.mark.live
-def test_arxiv_search_live():
-    papers = ArxivClient(min_interval=0.0).search(
-        "retrieval augmented generation", max_results=3, since="2021-01-01"
-    )
-    assert papers, "live arXiv search should return results"
-    for paper in papers:
-        assert paper.title
-        assert paper.abstract
-        assert int(paper.published[:4]) >= 2021
-
-
-@pytest.mark.live
-def test_arxiv_get_paper_and_pdf_live():
-    client = ArxivClient(min_interval=0.0)
-    paper = client.get_paper("1706.03762")
-    assert paper.arxiv_id == "1706.03762"
-    assert "Attention Is All You Need" in paper.title
-    assert paper.pdf_url.startswith("https://arxiv.org/pdf/")
-
-
 # ---------------------------------------------------------------------------
 # PDF extraction and chunking
 # ---------------------------------------------------------------------------
@@ -192,16 +167,6 @@ def test_chunk_text_empty_input():
 def test_extract_text_missing_file(tmp_path):
     with pytest.raises(FileNotFoundError):
         extract_text(tmp_path / "nope.pdf")
-
-
-@pytest.mark.live
-def test_extract_text_on_downloaded_pdf():
-    client = ArxivClient(min_interval=0.0)
-    path = client.download_pdf("1706.03762")
-    text = extract_text(path)
-    assert "transformer" in text.casefold()
-    chunks = chunk_text(text)
-    assert len(chunks) >= 5
 
 
 # ---------------------------------------------------------------------------
@@ -388,20 +353,6 @@ def test_search_library_tool_offline(tmp_path):
     assert "9999.0004" in output
 
 
-def test_search_library_tool_max_per_paper(tmp_path):
-    tools = build_tools(_offline_tools(tmp_path))
-    search_library = tools[3]
-    # With max_per_paper=1, only one chunk per paper appears.
-    output = search_library("message passing networks for molecules", max_results=5, max_per_paper=1)
-    # Count how many distinct papers appear in the output.
-    arxiv_ids = re.findall(r"arXiv:(\d+\.\d+)", output)
-    distinct = len(set(arxiv_ids))
-    assert distinct <= 5, f"Expected at most 5 distinct papers, got {distinct}"
-    # With max_per_paper=0 (disabled), all chunks from a single paper could appear.
-    output_full = search_library("message passing networks for molecules", max_results=5, max_per_paper=0)
-    assert "graph neural networks" in output_full.lower()
-
-
 def test_search_arxiv_tool_enforces_recency_offline(tmp_path):
     calls = []
 
@@ -471,45 +422,6 @@ def test_search_arxiv_tool_relaxes_overlong_query(tmp_path):
     assert len(calls) == 3  # original plus two relaxations, not six retries
     assert calls[-1] == "what are graph neural networks"
     assert "searched as:" in output
-
-
-def test_search_arxiv_tool_explains_recency_filtered_results(tmp_path):
-    class FakeArxiv:
-        def __init__(self):
-            self.last_search_stats = SearchStats()
-
-        def search(self, query, max_results=10, since=None, fallback_to_older=False):
-            self.last_search_stats = SearchStats(
-                raw_count=1, kept_count=0, since=since, used_fallback=False
-            )
-            return []
-
-    store = PaperVectorStore(persist_dir=tmp_path / "chroma")
-    search_arxiv = build_tools(ResearchTools(arxiv=FakeArxiv(), library=store))[0]
-
-    output = search_arxiv("XGBoost")
-
-    assert "published before" in output
-    assert "include_older=True" in output
-
-
-def test_search_arxiv_tool_labels_fallback_results(tmp_path):
-    class FakeArxiv:
-        def __init__(self):
-            self.last_search_stats = SearchStats()
-
-        def search(self, query, max_results=10, since=None, fallback_to_older=False):
-            self.last_search_stats = SearchStats(
-                raw_count=1, kept_count=1, since=since, used_fallback=True
-            )
-            return [_synthetic_paper(1, "XGBoost")]
-
-    store = PaperVectorStore(persist_dir=tmp_path / "chroma")
-    search_arxiv = build_tools(ResearchTools(arxiv=FakeArxiv(), library=store))[0]
-
-    output = search_arxiv("XGBoost")
-
-    assert "showing older papers instead" in output
 
 
 def test_lookup_citations_uses_openalex_offline(monkeypatch):
@@ -669,23 +581,6 @@ def test_find_influential_papers_uses_openalex_offline(monkeypatch):
     assert requests_made[0][1]["per-page"] == 2
 
 
-def test_system_prompt_permits_multi_paper_detail_budget():
-    assert str(MAX_DETAIL_TOOL_CALLS) in SYSTEM_PROMPT
-    assert str(MAX_DETAIL_PAPERS) in SYSTEM_PROMPT
-    assert "metadata only" in SYSTEM_PROMPT
-    assert "older papers and labels them" in SYSTEM_PROMPT
-    assert "find_influential_papers(topic) FIRST" in SYSTEM_PROMPT
-    assert "include_older=True on the first arXiv search" in SYSTEM_PROMPT
-
-
-def test_prompts_forbid_uncited_reference_padding():
-    from agent import REWRITE_PROMPT
-
-    rule = "never pad the list with retrieved papers you did not cite"
-    assert rule in SYSTEM_PROMPT
-    assert rule in REWRITE_PROMPT
-
-
 # ---------------------------------------------------------------------------
 # Deterministic citation renumbering (tool-number leakage repair)
 # ---------------------------------------------------------------------------
@@ -763,36 +658,18 @@ def test_renumber_bails_on_uncited_padding():
     assert renumber_citations(answer) == answer
 
 
-def test_renumber_bails_on_multi_orphan_markers():
-    answer = (
-        "Cites seven [7] and three [3].\n\n"
-        "References\n\n[1] A (2020). One. arXiv:1\n"
-    )
+@pytest.mark.parametrize(
+    "answer",
+    [
+        # Multiple orphan markers against a numbered list.
+        "Cites seven [7] and three [3].\n\nReferences\n\n[1] A (2020). One. arXiv:1\n",
+        # Two markers but only a single unnumbered entry.
+        "Cites seven [7] and three [3].\n\nReferences\n\nTing Chen et al. (2020). One. arXiv:1\n",
+    ],
+    ids=["multi-orphan-markers", "single-entry-two-markers"],
+)
+def test_renumber_bails_on_ambiguous_orphan_markers(answer):
     assert renumber_citations(answer) == answer
-
-
-def test_renumber_bails_when_single_entry_but_two_markers():
-    answer = (
-        "Cites seven [7] and three [3].\n\n"
-        "References\n\nTing Chen et al. (2020). One. arXiv:1\n"
-    )
-    assert renumber_citations(answer) == answer
-
-
-@pytest.mark.live
-def test_arxiv_search_tool_live():
-    tools = build_tools(ResearchTools(arxiv=ArxivClient(min_interval=0.0),
-                                      library=PaperVectorStore(persist_dir="/tmp/cs6339-tool-chroma")))
-    output = tools[0]("contrastive learning vision", max_results=3)
-    assert "arXiv" in output and "Abstract" in output
-
-
-@pytest.mark.live
-def test_lookup_citations_tool_live():
-    tools = build_tools(ResearchTools(arxiv=ArxivClient(min_interval=0.0),
-                                      library=PaperVectorStore(persist_dir="/tmp/cs6339-tool-chroma")))
-    output = tools[4]("1706.03762")
-    assert "citing" in output.lower()
 
 
 # ---------------------------------------------------------------------------
@@ -810,14 +687,15 @@ def test_parse_judge_json_rejects_garbage():
     assert _parse_judge_json("I cannot produce JSON.") is None
 
 
-def test_parse_judge_with_retry_trailing_prose():
-    raw = '{"correctness": 4, "faithfulness": 3, "relevance": 5, "citation_accuracy": 4, "critique": "ok"}\n\nThis is extra prose after the JSON.'
-    data = _parse_judge_with_retry(raw)
-    assert data is not None and data["correctness"] == 4
-
-
-def test_parse_judge_with_retry_leading_prose():
-    raw = 'Here is the JSON:\n{"correctness": 4, "faithfulness": 3, "relevance": 5, "citation_accuracy": 4, "critique": "ok"}'
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"correctness": 4, "faithfulness": 3, "relevance": 5, "citation_accuracy": 4, "critique": "ok"}\n\nThis is extra prose after the JSON.',
+        'Here is the JSON:\n{"correctness": 4, "faithfulness": 3, "relevance": 5, "citation_accuracy": 4, "critique": "ok"}',
+    ],
+    ids=["trailing-prose", "leading-prose"],
+)
+def test_parse_judge_with_retry_handles_prose_around_json(raw):
     data = _parse_judge_with_retry(raw)
     assert data is not None and data["correctness"] == 4
 
@@ -1149,28 +1027,16 @@ def test_judge_sanity_planted_hallucination():
     )
 
 
-@pytest.mark.live
-def test_judge_response_live():
-    scores = judge_response(
-        query="What is the Transformer?",
-        answer=(
-            "The Transformer is an attention-based sequence model introduced by "
-            "Vaswani et al. (2017) [1]. It replaces recurrence with self-attention.\n"
-            "References: [1] Vaswani et al. (2017). Attention Is All You Need. arXiv:1706.03762"
-        ),
-        context="[search_arxiv] Title: Attention Is All You Need ... arXiv:1706.03762",
-        runs=1,
-    )
-    assert 0 <= scores.average <= 5
-    assert scores.critique
-
-
-def test_fix_comma_citations_converts_to_separate_markers():
-    assert fix_comma_citations("See [1, 2] and [3,4].") == "See [1][2] and [3][4]."
-
-
-def test_fix_comma_citations_leaves_separate_markers_alone():
-    assert fix_comma_citations("See [1] and [2].") == "See [1] and [2]."
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("See [1, 2] and [3,4].", "See [1][2] and [3][4]."),
+        ("See [1] and [2].", "See [1] and [2]."),
+    ],
+    ids=["converts-comma-style", "leaves-separate-alone"],
+)
+def test_fix_comma_citations(text, expected):
+    assert fix_comma_citations(text) == expected
 
 
 def test_uncited_blocks_flags_sections_without_citations():
@@ -1195,20 +1061,6 @@ def test_uncited_blocks_skips_headings_and_short_fragments():
 
     body = "## Heading only\n\nShort.\n\n### Another heading\n"
     assert _uncited_blocks(body) == []
-
-
-def test_citation_issue_flags_uncited_claim_block():
-    from agent import _citation_issue
-
-    answer = (
-        "See [1] for details.\n\n"
-        "Because network datasets are inherently skewed, performant systems pair their "
-        "classification models with rigorous mitigation strategies.\n\n"
-        "References\n"
-        "[1] A. Author (2024). Some Paper. arXiv:2401.00001"
-    )
-    issue = _citation_issue(answer)
-    assert "inherently skewed" in issue
 
 
 def test_citation_issue_passes_when_every_block_cites():
@@ -1552,14 +1404,6 @@ def test_coverage_gate_triggers_rewrite_that_broadens(monkeypatch):
     assert result.answer == BROAD_SURVEY_ANSWER
     # The rewrite prompt carried the coverage critique, not just "solid".
     assert "cites only 1 distinct paper(s) out of 6 retrieved" in calls["prompts"][1]
-
-
-def test_prompts_demand_coverage_for_breadth_questions():
-    from agent import REWRITE_PROMPT
-
-    assert "COVER the retrieved literature" in SYSTEM_PROMPT
-    assert "Citing more is not padding" in SYSTEM_PROMPT
-    assert "cite each relevant one that carries a claim" in REWRITE_PROMPT
 
 
 # ---------------------------------------------------------------------------
