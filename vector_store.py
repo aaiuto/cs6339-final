@@ -52,7 +52,6 @@ class RetrievedChunk:
     pdf_url: str
     score: float = 0.0
     semantic_score: float = 0.0
-    keyword_score: float = 0.0
 
 
 class PaperVectorStore:
@@ -214,11 +213,10 @@ class PaperVectorStore:
 
         fused: dict[int, dict[str, float]] = {}
         for index, similarity in semantic_rank.items():
-            slot = fused.setdefault(index, {"semantic": similarity, "keyword": 0.0})
+            slot = fused.setdefault(index, {"semantic": similarity})
             slot["fusion"] = slot.get("fusion", 0.0) + rrf(semantic_positions[index] + 1)
         for index, score in keyword_rank.items():
-            slot = fused.setdefault(index, {"semantic": 0.0, "keyword": score})
-            slot["keyword"] = score
+            slot = fused.setdefault(index, {"semantic": 0.0})
             slot["fusion"] = slot.get("fusion", 0.0) + rrf(keyword_positions[index] + 1)
 
         results = []
@@ -239,7 +237,6 @@ class PaperVectorStore:
                     pdf_url=metadata.get("pdf_url", ""),
                     score=scores["fusion"],
                     semantic_score=scores["semantic"],
-                    keyword_score=scores["keyword"],
                 )
             )
         # Ties in the fused score resolve toward the semantically closer chunk.

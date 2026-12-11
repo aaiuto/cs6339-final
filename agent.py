@@ -190,11 +190,6 @@ def _block_citation_stats(body: str, min_chars: int = 60) -> tuple[int, list[str
     return eligible, uncited
 
 
-def _uncited_blocks(body: str, min_chars: int = 60) -> list[str]:
-    """List claim-bearing body blocks that carry no inline citation."""
-    return _block_citation_stats(body, min_chars)[1]
-
-
 def _citation_issue(answer: str) -> str:
     """Explain a failed structural citation check, for the judge critique."""
     reference = REFERENCES_RE.search(answer)
@@ -882,7 +877,6 @@ def answer_query(
     judge_runs: int = JUDGE_RUNS,
     generator_model: str = DEFAULT_MODEL,
     max_corrections: int = MAX_CORRECTIONS,
-    threshold: float = PASS_THRESHOLD,
     history: list[dict] | None = None,
     on_stage=None,
     prior_context: str | None = None,

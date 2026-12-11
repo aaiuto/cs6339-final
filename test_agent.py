@@ -130,8 +130,6 @@ def test_arxiv_paper_citation_and_year():
         pdf_url="https://arxiv.org/pdf/1706.03762",
     )
     assert paper.year == 2017
-    assert "et al." in paper.citation()
-    assert "Attention Is All You Need" in paper.citation()
 
 
 # ---------------------------------------------------------------------------
@@ -411,7 +409,7 @@ def test_search_arxiv_tool_relaxes_overlong_query(tmp_path):
             if len(query.split()) > 5:
                 self.last_search_stats = SearchStats(raw_count=0, since=since)
                 return []
-            self.last_search_stats = SearchStats(raw_count=5, kept_count=1, since=since)
+            self.last_search_stats = SearchStats(raw_count=5, since=since)
             return [_synthetic_paper(1, "graph neural networks")]
 
     store = PaperVectorStore(persist_dir=tmp_path / "chroma")
@@ -1039,8 +1037,8 @@ def test_fix_comma_citations(text, expected):
     assert fix_comma_citations(text) == expected
 
 
-def test_uncited_blocks_flags_sections_without_citations():
-    from agent import _uncited_blocks
+def test_block_citation_stats_flags_sections_without_citations():
+    from agent import _block_citation_stats
 
     body = (
         "## 1. Overview\n"
@@ -1051,16 +1049,18 @@ def test_uncited_blocks_flags_sections_without_citations():
         "- SMOTE: generating synthetic instances of minority attack classes.\n"
         "- Class Weighting: assigning higher penalty weights to minority classes.\n"
     )
-    uncited = _uncited_blocks(body)
+    eligible, uncited = _block_citation_stats(body)
+    assert eligible == 3
     assert any("inherently skewed" in block for block in uncited)
     assert any("SMOTE" in block for block in uncited)
 
 
-def test_uncited_blocks_skips_headings_and_short_fragments():
-    from agent import _uncited_blocks
+def test_block_citation_stats_skips_headings_and_short_fragments():
+    from agent import _block_citation_stats
 
     body = "## Heading only\n\nShort.\n\n### Another heading\n"
-    assert _uncited_blocks(body) == []
+    eligible, uncited = _block_citation_stats(body)
+    assert (eligible, uncited) == (0, [])
 
 
 def test_citation_issue_passes_when_every_block_cites():

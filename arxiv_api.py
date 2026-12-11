@@ -70,7 +70,6 @@ class SearchStats:
     """Diagnostics from the most recent :meth:`ArxivClient.search` call."""
 
     raw_count: int = 0
-    kept_count: int = 0
     since: str | None = None
     used_fallback: bool = False
 
@@ -91,14 +90,6 @@ class ArxivPaper:
     @property
     def year(self) -> int:
         return int(self.published[:4]) if self.published[:4].isdigit() else 0
-
-    def citation(self) -> str:
-        """Short citation string for inclusion in agent responses."""
-        if len(self.authors) > 1:
-            authors = f"{self.authors[0]} et al."
-        else:
-            authors = self.authors[0] if self.authors else "Unknown author"
-        return f"{authors} ({self.year}). {self.title}. arXiv:{self.arxiv_id}"
 
 
 def _parse_entry(entry: ElementTree.Element) -> ArxivPaper | None:
@@ -300,7 +291,6 @@ class ArxivClient:
         results = kept[:max_results]
         self.last_search_stats = SearchStats(
             raw_count=raw_count,
-            kept_count=len(results),
             since=since,
             used_fallback=used_fallback,
         )
