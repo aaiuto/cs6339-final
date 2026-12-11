@@ -978,6 +978,51 @@ def test_judge_rejects_reference_numbers_without_inline_citations(monkeypatch):
     assert "before the References section" in scores.critique
 
 
+def test_judge_rejects_uncited_listed_references(monkeypatch):
+    # Padding shape (the one that failed CI): the reference list is longer than
+    # the set cited in the body. The critique must name the uncited entries so
+    # the rewriter can remove them, instead of the generic "numbered
+    # consecutively" message that leaves the real defect unnamed.
+    payload = (
+        '{"correctness": 5, "faithfulness": 5, "relevance": 5, '
+        '"citation_accuracy": 5, "critique": "solid"}'
+    )
+    _patch_fake_chat(monkeypatch, [payload])
+    answer = (
+        "A claim [2][3][7][10].\n\nReferences\n"
+        "[1] A. Author (2020). One. arXiv:2001.00001\n"
+        "[2] B. Author (2021). Two. arXiv:2002.00002\n"
+        "[3] C. Author (2022). Three. arXiv:2003.00003\n"
+        "[7] D. Author (2023). Four. arXiv:2007.00004\n"
+        "[10] E. Author (2024). Five. arXiv:2010.00005"
+    )
+
+    scores = judge_response("q", answer, "ctx")
+
+    assert not scores.citations_present
+    assert "[1]" in scores.critique
+    assert "never cited" in scores.critique
+    assert scores.citation_accuracy == CITATION_MISSING_CAP
+    assert not scores.passed
+
+
+def test_citation_issue_padding_names_uncited_entries():
+    from agent import _citation_issue
+
+    answer = (
+        "A claim [2][3].\n\nReferences\n"
+        "[1] A. Author (2020). One. arXiv:2001.00001\n"
+        "[2] B. Author (2021). Two. arXiv:2002.00002\n"
+        "[3] C. Author (2022). Three. arXiv:2003.00003"
+    )
+    issue = _citation_issue(answer)
+    # The critique must name the uncited entry ([1]) and instruct removal,
+    # rather than the generic "numbered consecutively" message.
+    assert "[1]" in issue
+    assert "never cited" in issue
+    assert "Remove the uncited entries" in issue
+
+
 def test_pass_requires_minimum_score_on_every_metric():
     scores = JudgeScores(
         correctness=2, faithfulness=5, relevance=2, citation_accuracy=5
@@ -1283,9 +1328,14 @@ def test_space_reference_entries_splits_flowing_references():
     assert "arXiv:2001.00001\n\n[2] B. Author" in spaced
     assert space_reference_entries(spaced) == spaced  # idempotent
 
-    # Parsing and the structural gate still work on the spaced form.
+    # Parsing still works on the spaced form, and the structural gate now
+    # flags the uncited listed entry instead of passing it: a reference list
+    # must match the set cited in the body (no-padding rule), so [2] -- listed
+    # but never cited -- is named in the critique.
     assert parse_reference_map(spaced) == {"1": "2001.00001", "2": "2101.00002"}
-    assert _citation_issue(spaced) == ""
+    issue = _citation_issue(spaced)
+    assert "[2]" in issue
+    assert "never cited" in issue
 
     # Numbered "n." entries are split too, and answers without a References
     # section are untouched.

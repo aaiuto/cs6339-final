@@ -221,6 +221,14 @@ def _citation_issue(answer: str) -> str:
             "Every inline [n] must map to a numbered entry in References; "
             f"the body cites {orphans} with no matching entry."
         )
+    uncited_listed = defined_numbers - body_numbers
+    if uncited_listed:
+        numbers = ", ".join(f"[{n}]" for n in sorted(uncited_listed))
+        return (
+            "Every listed reference must be cited in the body; "
+            f"{numbers} never cited. Remove the uncited entries and "
+            "renumber the remaining ones consecutively starting at [1]."
+        )
     if defined_numbers and defined_numbers != set(range(1, max(defined_numbers) + 1)):
         return "References must be numbered consecutively starting at [1]."
     return ""
