@@ -24,6 +24,7 @@ from agent import (
     MIN_METRIC_SCORE,
     MAX_DETAIL_TOOL_CALLS,
     SYSTEM_PROMPT,
+    UNGROUNDED_REFERENCE_CAP,
     JudgeScores,
     _parse_judge_json,
     _parse_judge_with_retry,
@@ -880,7 +881,11 @@ def test_judge_uses_one_deterministic_call_for_clear_score(monkeypatch):
     )
     calls = _patch_fake_chat(monkeypatch, [payload])
 
-    scores = judge_response("q", _cited_answer(), "ctx")
+    # The context must carry the cited ID: the grounding guard rejects
+    # references whose arXiv ID never appeared in a tool result.
+    scores = judge_response(
+        "q", _cited_answer(), "[search_arxiv] arXiv ID: 1706.03762"
+    )
 
     assert scores.average == 5
     assert scores.passed
@@ -911,7 +916,9 @@ def test_judge_detects_inline_references_heading(monkeypatch):
     _patch_fake_chat(monkeypatch, [payload])
     answer = "A claim [1].\nReferences: [1] A. Author (2017). Title. arXiv:1706.03762"
 
-    scores = judge_response("q", answer, "ctx")
+    scores = judge_response(
+        "q", answer, "[search_arxiv] arXiv ID: 1706.03762"
+    )
 
     assert scores.citations_present
     assert scores.citation_accuracy == 5
@@ -1331,3 +1338,255 @@ def test_bm25_index_rebuild_is_race_safe():
     for thread in threads:
         thread.join()
     assert not errors
+
+
+# ---------------------------------------------------------------------------
+# Breadth / coverage guard (survey + author-contribution questions)
+# ---------------------------------------------------------------------------
+
+BREADTH_QUERY = "What are the main approaches to reinforcement learning for robotics?"
+
+# Six distinct papers in search_arxiv output format, as the agent would see.
+RICH_CONTEXT = (
+    "[search_arxiv] Found 6 arXiv papers for: reinforcement learning robotics\n\n"
+    + "\n\n".join(
+        f"{i}. Paper number {i}\n"
+        f"   arXiv ID: 200{i}.0000{i}\n"
+        f"   Authors: A. Author, B. Author\n"
+        f"   Abstract: Abstract text for paper {i}.\n"
+        f"   PDF: https://arxiv.org/pdf/200{i}.0000{i}"
+        for i in range(1, 7)
+    )
+)
+
+# Structurally valid citations (passes _citation_issue) but cites ONE paper:
+# the thin-survey defect the coverage guard exists to catch.
+THIN_SURVEY_ANSWER = (
+    "Reinforcement learning for robotics spans several approaches, but this "
+    "overview is anchored by a single line of work [1].\n\n"
+    "References\n"
+    "[1] A. Author (2001). Survey of robotic control. arXiv:2001.00001"
+)
+
+# Same query, adequate coverage: three distinct papers, each carrying a claim.
+BROAD_SURVEY_ANSWER = (
+    "Reinforcement learning for robotics spans model-based control [1], "
+    "sim-to-real transfer [2], and reward shaping [3].\n\n"
+    "References\n"
+    "[1] A. Author (2001). Title. arXiv:2001.00001\n"
+    "[2] B. Author (2002). Title. arXiv:2002.00002\n"
+    "[3] C. Author (2003). Title. arXiv:2003.00003"
+)
+
+
+def test_breadth_regex_matches_author_and_survey_queries():
+    from agent import BREADTH_QUESTION_RE
+
+    assert BREADTH_QUESTION_RE.search(
+        "what has Demis Hassabis contributed to the literature in machine "
+        "learning and artificial intelligence?"
+    )
+    assert BREADTH_QUESTION_RE.search(BREADTH_QUERY)
+    assert BREADTH_QUESTION_RE.search(
+        "Compare transformer-based models vs RNN-based models in NLP"
+    )
+    # Narrow questions must not match, or single-source answers get punished.
+    assert not BREADTH_QUESTION_RE.search("What is the Transformer?")
+    assert not BREADTH_QUESTION_RE.search(
+        "Explain how contrastive learning works in a simple way for beginners"
+    )
+
+
+def test_retrieved_paper_ids_parses_both_tool_formats():
+    from agent import _retrieved_paper_ids
+
+    context = (
+        "[search_arxiv] 1. Paper\n   arXiv ID: 1706.03762v2\n"
+        "[lookup_citations] 2. Citing work — arXiv:2002.05709\n"
+        "[search_arxiv] 3. Duplicate record. arXiv ID: 1706.03762.\n"
+        "PDF: https://arxiv.org/pdf/1706.03762"
+    )
+    # Version suffixes, trailing dots, and duplicate records collapse; the
+    # lowercase arxiv.org PDF URL does not count as an ID label.
+    assert _retrieved_paper_ids(context) == {"1706.03762", "2002.05709"}
+
+
+def test_cited_paper_count_ignores_reference_list_numbers():
+    from agent import _cited_paper_count
+
+    assert _cited_paper_count(THIN_SURVEY_ANSWER) == 1
+    assert _cited_paper_count(BROAD_SURVEY_ANSWER) == 3
+
+
+def test_coverage_issue_fires_only_for_thin_breadth_answers():
+    from agent import _coverage_issue
+
+    issue = _coverage_issue(BREADTH_QUERY, THIN_SURVEY_ANSWER, RICH_CONTEXT)
+    assert "cites only 1 distinct paper(s) out of 6 retrieved" in issue
+
+    # Narrow question over the same context: not a breadth defect.
+    assert (
+        _coverage_issue(
+            "What does arXiv:2001.00001 improve over prior controllers?",
+            THIN_SURVEY_ANSWER,
+            RICH_CONTEXT,
+        )
+        == ""
+    )
+    # Breadth question with adequate coverage: silent.
+    assert _coverage_issue(BREADTH_QUERY, BROAD_SURVEY_ANSWER, RICH_CONTEXT) == ""
+    # Breadth question over a thin retrieval: cannot demand more sources.
+    assert (
+        _coverage_issue(
+            BREADTH_QUERY, THIN_SURVEY_ANSWER, "[search_arxiv] arXiv ID: 2001.00001"
+        )
+        == ""
+    )
+
+
+def test_coverage_gate_caps_relevance_and_fails_pass(monkeypatch):
+    payload = (
+        '{"correctness": 5, "faithfulness": 5, "relevance": 5, '
+        '"citation_accuracy": 5, "critique": "solid"}'
+    )
+    _patch_fake_chat(monkeypatch, [payload])
+
+    scores = judge_response(BREADTH_QUERY, THIN_SURVEY_ANSWER, RICH_CONTEXT)
+
+    assert not scores.coverage_ok
+    assert not scores.passed  # forces the existing rewrite loop to run
+    assert scores.relevance <= MIN_METRIC_SCORE - 1  # capped for the badge
+    assert "cites only 1 distinct paper(s) out of 6 retrieved" in scores.critique
+
+
+def test_coverage_gate_silent_for_adequate_survey(monkeypatch):
+    payload = (
+        '{"correctness": 5, "faithfulness": 5, "relevance": 5, '
+        '"citation_accuracy": 5, "critique": "solid"}'
+    )
+    _patch_fake_chat(monkeypatch, [payload])
+
+    scores = judge_response(BREADTH_QUERY, BROAD_SURVEY_ANSWER, RICH_CONTEXT)
+
+    assert scores.coverage_ok
+    assert scores.passed
+
+
+def test_coverage_gate_triggers_rewrite_that_broadens(monkeypatch):
+    """End-to-end: thin survey answer fails the gate, the correction loop
+    rewrites from the same context, and the broadened answer passes."""
+    payload = (
+        '{"correctness": 5, "faithfulness": 5, "relevance": 5, '
+        '"citation_accuracy": 5, "critique": "solid"}'
+    )
+    # Consumption order: judge #1, rewrite call, judge #2.
+    calls = _patch_fake_chat(monkeypatch, [payload, BROAD_SURVEY_ANSWER, payload])
+
+    class FakeAgent:
+        def invoke(self, messages_payload, config=None):
+            class ToolMessage:
+                type = "tool"
+                name = "search_arxiv"
+                content = RICH_CONTEXT
+
+            class AiMessage:
+                type = "ai"
+                content = THIN_SURVEY_ANSWER
+                content_blocks = []
+
+            return {"messages": [ToolMessage(), AiMessage()]}
+
+    result = answer_query(FakeAgent(), BREADTH_QUERY)
+
+    assert result.corrections == 1
+    assert result.answer == BROAD_SURVEY_ANSWER
+    # The rewrite prompt carried the coverage critique, not just "solid".
+    assert "cites only 1 distinct paper(s) out of 6 retrieved" in calls["prompts"][1]
+
+
+def test_prompts_demand_coverage_for_breadth_questions():
+    from agent import REWRITE_PROMPT
+
+    assert "COVER the retrieved literature" in SYSTEM_PROMPT
+    assert "Citing more is not padding" in SYSTEM_PROMPT
+    assert "cite each relevant one that carries a claim" in REWRITE_PROMPT
+
+
+# ---------------------------------------------------------------------------
+# Reference grounding guard (fabricated arXiv IDs in the References list)
+# ---------------------------------------------------------------------------
+
+
+def test_ungrounded_reference_ids_flags_fabricated_citations():
+    from agent import _ungrounded_reference_ids
+
+    answer = (
+        "Real claim [1] and made-up claim [2].\n\nReferences\n"
+        "[1] A. Author (2001). Title. arXiv:2001.00001\n"
+        "[2] Fake Author (2099). Fake Title. arXiv:9999.99999"
+    )
+    context = "[search_arxiv] arXiv ID: 2001.00001"
+    assert _ungrounded_reference_ids(answer, context) == {"2": "9999.99999"}
+    # Prior-turn context grounds the citation (follow-up questions), and a
+    # version suffix on either side does not create a false mismatch.
+    assert (
+        _ungrounded_reference_ids(
+            answer.replace("arXiv:9999.99999", "arXiv:9999.99999v3"),
+            context + "\n[search_arxiv] arXiv ID: 9999.99999",
+        )
+        == {}
+    )
+
+
+def test_judge_caps_citation_for_ungrounded_references(monkeypatch):
+    payload = (
+        '{"correctness": 5, "faithfulness": 5, "relevance": 5, '
+        '"citation_accuracy": 5, "critique": "solid"}'
+    )
+    _patch_fake_chat(monkeypatch, [payload])
+
+    answer = (
+        "Claim one about robotics [1]. Claim two about a paper that was never "
+        "retrieved [2].\n\nReferences\n"
+        "[1] A. Author (2001). Title. arXiv:2001.00001\n"
+        "[2] Fake Author (2099). Fake Title. arXiv:9999.99999"
+    )
+    context = "[search_arxiv] arXiv ID: 2001.00001"
+
+    scores = judge_response("q", answer, context)
+
+    assert scores.citation_accuracy <= UNGROUNDED_REFERENCE_CAP
+    assert not scores.passed  # cap < MIN_METRIC_SCORE forces the rewrite loop
+    assert "arXiv:9999.99999" in scores.critique
+    assert "never appeared in the retrieved results" in scores.critique
+
+
+def test_citation_issue_names_orphan_inline_numbers():
+    from agent import _citation_issue
+
+    answer = (
+        "Claims one [1], two [2], and three [9].\n\nReferences\n"
+        "[1] A. Author (2001). Title. arXiv:2001.00001\n"
+        "[2] B. Author (2002). Title. arXiv:2002.00002"
+    )
+    issue = _citation_issue(answer)
+    # The critique must name the orphan so the rewriter can drop or fix it.
+    assert "[9]" in issue
+    assert "no matching entry" in issue
+
+
+def test_reference_parsing_handles_bullet_lists():
+    """Regression: a 5/5 answer wrote its References as '- [n] ...' bullets;
+    the leading '- ' made every entry invisible to the ID parser (no UI
+    links, no grounding check) and to the spacing fix (run-together render)."""
+    from agent import parse_reference_map, space_reference_entries
+
+    bulleted = (
+        "Claims [1] and [2].\n\nReferences\n"
+        "- [1] A. Author (2001). Title. arXiv:2001.00001\n"
+        "- [2] B. Author (2002). Title. arXiv:2002.00002"
+    )
+    assert parse_reference_map(bulleted) == {"1": "2001.00001", "2": "2002.00002"}
+    spaced = space_reference_entries(bulleted)
+    assert "arXiv:2001.00001\n\n- [2] B. Author" in spaced
+    assert space_reference_entries(spaced) == spaced  # idempotent

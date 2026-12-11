@@ -25,6 +25,8 @@ Answer with [n] inline citations + References section
 Judge model (1 call; a 2nd only if the score is near 3.5)
    scores: correctness / faithfulness / relevance / citation_accuracy (0–5)
    │  no [n] in body / References / comma-style [1, 2] / >1/3 of paragraphs uncited → citation score capped at 1
+   │  a References entry whose arXiv ID never appeared in retrieval → citation score capped at 1 (grounding guard)
+   │  survey/compare/author question citing ≤2 of ≥5 retrieved papers → relevance capped at 2 (thin-coverage guard)
    │  avg < 3.5, any metric < 3, or flagged → one grounded rewrite from critique + context, re-score once
    ▼
 EvaluatedAnswer (answer + scores + tool-call log)

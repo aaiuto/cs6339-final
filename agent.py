@@ -41,10 +41,18 @@ JUDGE_RECHECK_MARGIN = 0.5  # re-judge once only when this close to the threshol
 PASS_THRESHOLD = 3.5
 MIN_METRIC_SCORE = 3  # no metric below this may pass, even if the average is 3.5+
 CITATION_MISSING_CAP = 1  # citation score when required citations are absent
+UNGROUNDED_REFERENCE_CAP = 1  # citation score when a reference cites an ID never retrieved
 MAX_CORRECTIONS = 1
 MAX_AGENT_TOOL_CALLS = 3  # soft budget for a single-paper question
 MAX_DETAIL_TOOL_CALLS = 6  # soft budget when several papers need a closer read
 MAX_DETAIL_PAPERS = 3
+# Breadth enforcement for survey/overview/author questions. A broad question
+# answered by citing only a sliver of a rich retrieved set is flagged, the same
+# way the citation guard flags missing inline citations. Tunable: raise
+# MAX_THIN_CITED for stricter thoroughness, or lower MIN_RETRIEVED_FOR_COVERAGE
+# to fire on smaller result sets.
+MIN_RETRIEVED_FOR_COVERAGE = 5
+MAX_THIN_CITED = 2
 # Hard safety net, deliberately generous: LangGraph counts super-steps, so one
 # model->tool round is ~2 ticks; 8 only fit ~3 rounds and killed otherwise
 # valid runs. 30 bounds runaway loops without constraining normal queries.
@@ -67,7 +75,8 @@ Working strategy (be economical):
 3. If the question needs detail beyond abstracts (methods, results, comparisons), call index_paper on the most relevant paper, then search_library once. Stay within {MAX_AGENT_TOOL_CALLS} tool calls for a single-paper question.
 4. For "who cites / what built on / follow-ups" questions, use lookup_citations instead of another search. Its results include arXiv IDs when available; pass those IDs directly to get_paper or index_paper.
 5. When the question asks for SEVERAL papers with specific details (for example, "find papers that cite X and explain how each improves attention"), you may use up to {MAX_DETAIL_TOOL_CALLS} tool calls and index at most {MAX_DETAIL_PAPERS} citing papers. Prioritize the most relevant ones and list the rest from metadata only.
-6. Only if the first search returns nothing relevant, retry search_arxiv once with broader terms. Otherwise synthesize the answer from what you already retrieved.
+6. For broad survey/overview questions ("main approaches", "survey of X", "compare X and Y") and for a person's contributions ("what has X contributed", "the work of X"), COVER the retrieved literature instead of collapsing onto one paper: identify the major research threads across the results and cite a distinct paper for each thread you discuss. You may use up to {MAX_DETAIL_TOOL_CALLS} tool calls to assemble the set. For author questions, search the author's name across their research threads (arXiv ``all:`` matches authors), give find_influential_papers a clean topic rather than a person plus project names, and remember many landmark AI papers are journal-only (Nature/Science) and not on arXiv — say so plainly instead of citing an unrelated paper.
+7. Only if the first search returns nothing relevant, retry search_arxiv once with broader terms. Otherwise synthesize the answer from what you already retrieved.
 
 Answer style:
 - Match the register the query implies: "simply for a beginner" means plain language, defined terms, and minimal jargon; expert queries may use full technical vocabulary.
@@ -81,6 +90,7 @@ Grounding rules (strict):
 - Number your References consecutively from [1], in order of first citation; never reuse numbers from search results or tool output.
 - Every inline [n] must match the entry for the paper you just cited, and every paper you cite must appear in the list. Conversely, never pad the list with retrieved papers you did not cite: include only references the body actually uses.
 - Give every claim-bearing sentence or bullet at least one inline citation.
+- For survey, comparison, or author-contribution questions, engage the multiple distinct papers in the retrieved results: state what each relevant one contributes and cite it. Do not build the whole answer on one or two papers when several were retrieved. Citing more is not padding: every cited paper must still carry a real claim in the body, so this asks you to discuss more, not just list more.
 - If the requested paper does not exist or retrieval returns nothing relevant, say so plainly and suggest a narrower query; mention related papers only when they actually appear in the retrieved results with exact metadata.
 - Only answer academic CS/AI research questions; politely decline non-academic topics.
 """
@@ -125,6 +135,7 @@ Rules (strict):
 - Number your References consecutively from [1], in order of first citation; never reuse numbers from search results or tool output.
 - Every inline [n] must match the entry for the paper you just cited, and every paper you cite must appear in the list. Conversely, never pad the list with retrieved papers you did not cite: include only references the body actually uses.
 - Give every claim-bearing sentence or bullet at least one inline citation.
+- For survey, comparison, or author-contribution questions, cover the distinct papers in the source context: cite each relevant one that carries a claim, rather than resting the answer on one or two sources.
 - If the critique flags citation numbering, rebuild the References list starting at [1] in order of first citation and update every inline marker to match.
 - Remove any claim the context does not support rather than guessing.
 - Address every part of the original query; do not mention the critique or the review process in your answer.
@@ -205,10 +216,124 @@ def _citation_issue(answer: str) -> str:
     defined_numbers = {int(n) for n in re.findall(r"\[(\d+)\]", reference_text)}
     defined_numbers |= {int(n) for n in re.findall(r"(?m)^[ \t]*(\d+)\.", reference_text)}
     if body_numbers - defined_numbers:
-        return "Every inline [n] must map to a numbered entry in References."
+        orphans = ", ".join(f"[{n}]" for n in sorted(body_numbers - defined_numbers))
+        return (
+            "Every inline [n] must map to a numbered entry in References; "
+            f"the body cites {orphans} with no matching entry."
+        )
     if defined_numbers and defined_numbers != set(range(1, max(defined_numbers) + 1)):
         return "References must be numbered consecutively starting at [1]."
     return ""
+
+
+# ---------------------------------------------------------------------------
+# Breadth / coverage guard (survey, comparison, author-contribution questions)
+# ---------------------------------------------------------------------------
+
+# Question wording that expects a broad synthesis across many papers rather
+# than a focused answer. Kept deliberately narrow: a false positive here would
+# punish correct single-source answers to narrow questions.
+BREADTH_QUESTION_RE = re.compile(
+    r"(?i)\b("
+    r"survey|overview|main approaches|approaches to|key papers|"
+    r"most important|most influential|landmark|foundational|seminal|"
+    r"state of the field|state of the art|history of|"
+    r"compare|comparison|versus|"
+    r"contributions?|contributed|body of work|papers by|"
+    r"literature on|literature in|major breakthrough|major advance|"
+    r"review of"
+    r")\b"
+)
+
+# Tool outputs label papers as "arXiv ID: 1706.03762" (search_arxiv/get_paper)
+# or "arXiv:1706.03762" (the OpenAlex tools); one pattern covers both. Lower-
+# case arxiv.org PDF URLs deliberately do not match, so only real IDs count.
+_ARXIV_ID_IN_CONTEXT_RE = re.compile(r"arXiv(?: ID)?:\s*([0-9A-Za-z./_-]+)")
+
+
+def _retrieved_paper_ids(context: str) -> set[str]:
+    """Distinct arXiv IDs appearing anywhere in the retrieved tool context."""
+    ids: set[str] = set()
+    for raw in _ARXIV_ID_IN_CONTEXT_RE.findall(context):
+        cleaned = _canonical_arxiv_id(raw)
+        if cleaned:
+            ids.add(cleaned)
+    return ids
+
+
+def _canonical_arxiv_id(raw: str) -> str:
+    """Strip version suffixes and trailing dots so both sides compare equal."""
+    return re.sub(r"v\d+$", "", raw.rstrip("."))
+
+
+def _ungrounded_reference_ids(answer: str, context: str) -> dict[str, str]:
+    """Map reference numbers to arXiv IDs that never appeared in the context.
+
+    Every ID listed in an answer's References must come from a tool result —
+    this turn's context or the prior turns' context passed alongside it
+    (follow-up questions resolve against earlier retrievals). An ID outside
+    that set cannot be traced to retrieved evidence; in practice it is a
+    fabricated or mistyped reference. Compares :func:`parse_reference_map`
+    against :func:`_retrieved_paper_ids`, version suffixes normalized on both
+    sides.
+    """
+    grounded = _retrieved_paper_ids(context)
+    return {
+        num: _canonical_arxiv_id(aid)
+        for num, aid in parse_reference_map(answer).items()
+        if _canonical_arxiv_id(aid) not in grounded
+    }
+
+
+def _ungrounded_references_message(ungrounded: dict[str, str]) -> str:
+    entries = ", ".join(
+        f"[{num}] (arXiv:{aid})"
+        for num, aid in sorted(ungrounded.items(), key=lambda kv: int(kv[0]))
+    )
+    return (
+        f"References {entries} cite arXiv IDs that never appeared in the "
+        "retrieved results — remove them or replace them with papers that "
+        "were actually retrieved."
+    )
+
+
+def _cited_paper_count(answer: str) -> int:
+    """How many distinct sources the answer body actually engages.
+
+    Counts distinct inline ``[n]`` markers before the References heading;
+    after :func:`renumber_citations` each marker denotes one paper.
+    """
+    reference = REFERENCES_RE.search(answer)
+    body = answer[: reference.start()] if reference else answer
+    return len(set(re.findall(r"\[(\d+)\]", body)))
+
+
+def _coverage_issue(query: str, answer: str, context: str) -> str:
+    """Explain a too-thin answer to a breadth question, for the judge critique.
+
+    Mirrors the structural citation guard: a deterministic gate for a defect
+    the LLM judge scores vacuously (relevance 5/5 on a one-citation survey).
+    Fires only when all three hold, so narrow questions, small result sets,
+    and adequately broad answers are never penalized: the query reads as a
+    survey/overview/author question, the context holds at least
+    ``MIN_RETRIEVED_FOR_COVERAGE`` distinct papers, and the answer body cites
+    at most ``MAX_THIN_CITED`` of them.
+    """
+    if not BREADTH_QUESTION_RE.search(query):
+        return ""
+    retrieved = _retrieved_paper_ids(context)
+    if len(retrieved) < MIN_RETRIEVED_FOR_COVERAGE:
+        return ""
+    cited = _cited_paper_count(answer)
+    if cited > MAX_THIN_CITED:
+        return ""
+    return (
+        f"This is a broad survey/overview question, but the answer cites only "
+        f"{cited} distinct paper(s) out of {len(retrieved)} retrieved. Cover the "
+        f"main threads of the retrieved literature: state what each relevant "
+        f"paper contributes and cite it, instead of resting the answer on one "
+        f"or two sources."
+    )
 
 
 def fix_comma_citations(answer: str) -> str:
@@ -320,14 +445,15 @@ def parse_reference_map(answer: str) -> dict[str, str]:
     Parses the References section itself -- the agent's own numbering -- which
     is the only reliable place where the ``[n]`` <-> arXiv ID pairing is
     recorded. Entries may be written either ``[1] ... arXiv:1706.03762`` or
-    ``1. ... arXiv:1706.03762``; entries without an arXiv ID are skipped.
+    ``1. ... arXiv:1706.03762``, optionally as a ``-``/``*`` bullet list;
+    entries without an arXiv ID are skipped.
     """
     reference = REFERENCES_RE.search(answer)
     if not reference:
         return {}
     mapping: dict[str, str] = {}
     for line in answer[reference.start():].splitlines():
-        match = re.match(r"^\s*(?:\[(\d+)\]|(\d+)\.)\s*(.*)$", line)
+        match = re.match(r"^\s*(?:[-*][ \t]+)?(?:\[(\d+)\]|(\d+)\.)\s*(.*)$", line)
         if not match:
             continue
         number = match.group(1) or match.group(2)
@@ -355,7 +481,9 @@ def space_reference_entries(content: str) -> str:
     out: list[str] = []
     for line in tail.splitlines():
         stripped = line.strip()
-        if out and out[-1].strip() and re.match(r"^(?:\[\d+\]|\d+[.)])\s", stripped):
+        if out and out[-1].strip() and re.match(
+            r"^(?:[-*][ \t]+)?(?:\[\d+\]|\d+[.)])\s", stripped
+        ):
             out.append("")
         out.append(line)
     return head + "\n".join(out)
@@ -363,7 +491,7 @@ def space_reference_entries(content: str) -> str:
 
 @dataclass
 class JudgeScores:
-    """The four judge metrics, an actionable critique, and a citation check."""
+    """The four judge metrics, an actionable critique, and structural gates."""
 
     correctness: int = 0
     faithfulness: int = 0
@@ -371,6 +499,7 @@ class JudgeScores:
     citation_accuracy: int = 0
     critique: str = ""
     citations_present: bool = True
+    coverage_ok: bool = True  # False when a breadth question got a thin answer
 
     @property
     def average(self) -> float:
@@ -383,6 +512,7 @@ class JudgeScores:
             self.average >= PASS_THRESHOLD
             and all(score >= MIN_METRIC_SCORE for score in metrics)
             and self.citations_present
+            and self.coverage_ok
         )
 
 
@@ -570,13 +700,24 @@ def judge_response(
                 judgments.append(data)
 
     citations_present = _has_required_citations(answer)
+    coverage_issue = _coverage_issue(query, answer, context)
+    # Grounding spans this turn's tool results plus prior turns' context: a
+    # follow-up answer may legitimately cite papers retrieved earlier.
+    ungrounded = _ungrounded_reference_ids(
+        answer, f"{context}\n{prior_context or ''}"
+    )
     if not judgments:
         critique = "Judge returned no parsable scores."
         if not citations_present:
             critique = _citation_issue(answer) + " " + critique
+        if ungrounded:
+            critique = _ungrounded_references_message(ungrounded) + " " + critique
+        if coverage_issue:
+            critique = coverage_issue + " " + critique
         return JudgeScores(
             critique=critique,
             citations_present=citations_present,
+            coverage_ok=not coverage_issue,
         )
 
     critiques = [str(data.get("critique", "")) for data in judgments]
@@ -598,6 +739,24 @@ def judge_response(
             _citation_issue(answer) + " "
             + (scores.critique or "Add inline citations for the factual claims.")
         )
+    if coverage_issue:
+        # A one-or-two-paper answer to a survey question does not address the
+        # question's scope, so cap relevance below the per-metric floor (same
+        # treatment the citation guard gives citation_accuracy) and let the
+        # critique drive the rewrite toward broader coverage.
+        scores.relevance = min(scores.relevance, MIN_METRIC_SCORE - 1)
+        scores.coverage_ok = False
+        scores.critique = (coverage_issue + " " + scores.critique).strip()
+    if ungrounded:
+        # Fabricated or mistyped references: cap the citation metric like a
+        # missing-citation failure and name the offending entries, so the
+        # rewrite drops or replaces them instead of defending the list.
+        scores.citation_accuracy = min(
+            scores.citation_accuracy, UNGROUNDED_REFERENCE_CAP
+        )
+        scores.critique = (
+            _ungrounded_references_message(ungrounded) + " " + scores.critique
+        ).strip()
     return scores
 
 
