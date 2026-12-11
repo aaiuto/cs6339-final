@@ -70,7 +70,9 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 uv venv
 uv pip install -r requirements.txt
 
-# Activate the environment when running commands directly (optional)
+# Activate the environment — required for the checks below and every command
+# in Running. (`uv pip install` works without it; alternatively prefix any
+# command with `uv run`, e.g. `uv run streamlit run frontend/app.py`.)
 source .venv/bin/activate
 ```
 
