@@ -44,7 +44,7 @@ EvaluatedAnswer (answer + scores + tool-call log)
 | `frontend/app.py` | Streamlit chat UI: session chat memory, progress stages, judge scores/critique/retrieval trace, per-answer re-evaluation, per-answer PDF export |
 | `pdf_export.py` | Renders the agent's answer (+ References) as a printable PDF with reportlab; per-answer download button in the UI |
 | `test_agent.py` | Unit + live tests for every layer |
-| `test_scenarios.py` | 5 literature scenarios + 2 red-team scenarios, end-to-end, asserting avg judge score ≥ 3.5 |
+| `test_scenarios.py` | 5 literature scenarios + 2 red-team scenarios, end-to-end; pass/fail is structural (on-topic, inline citations, References section), not judge-scored |
 | `test_pdf_export.py` | Offline tests for the PDF export: answer + References rendering, flagged-score marking, filename slugs |
 
 ## Setup
