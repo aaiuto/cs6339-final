@@ -29,13 +29,92 @@ from langchain.agents import create_agent
 from langchain_google_genai import ChatGoogleGenerativeAI
 
 from arxiv_api import ArxivClient
-from tools import RECENT_YEARS_WINDOW, ResearchTools, build_tools
+from tools import (
+    RECENT_YEARS_WINDOW,
+    ResearchTools,
+    build_tools,
+    reset_tool_budget,
+)
 from vector_store import PaperVectorStore
 
 load_dotenv()
 
-DEFAULT_MODEL = "google_genai:gemini-3.5-flash-lite"
+DEFAULT_MODEL = os.getenv("AGENT_MODEL", "google_genai:gemini-3.5-flash-lite")
 JUDGE_MODEL = os.getenv("JUDGE_MODEL", DEFAULT_MODEL)
+# Default OpenAI-compatible endpoint for locally hosted models (e.g. oMLX).
+LOCAL_BASE_URL = os.getenv("LOCAL_BASE_URL", "http://127.0.0.1:8000/v1")
+# Sampling settings for local calls. temperature 0.7 is Qwen's recommended
+# value for agent/tool use; judge_response overrides it to 0 for a
+# deterministic judge. Pinning the whole pipeline to temp=0 was tried and
+# degenerated greedy agent trajectories (zero-tool answers, tool loops to
+# the recursion limit) regardless of presence_penalty.
+LOCAL_SAMPLING = {
+    "temperature": 0.7,
+    "top_p": 0.80,
+    "top_k": 20,
+    "min_p": 0.0,
+    "presence_penalty": 1.5,
+    "repetition_penalty": 1.0,
+}
+
+
+def _build_chat_model(model_name: str, *, temperature: float | None = None):
+    """Resolve a model spec to a LangChain chat model.
+
+    Supported specs:
+      * ``google_genai:<model>`` -> ChatGoogleGenerativeAI (default path;
+        ``temperature`` is ignored — the provider default applies).
+      * ``openai:<model>`` -> ChatOpenAI against a local OpenAI-compatible
+        server (``LOCAL_BASE_URL``, default http://127.0.0.1:8000/v1).
+        Requires ``LOCAL_API_KEY`` to be set. ``temperature`` overrides
+        ``LOCAL_SAMPLING`` (the judge pins it to 0 for determinism).
+    """
+    if model_name.startswith("openai:"):
+        from langchain_openai import ChatOpenAI
+
+        if not os.getenv("LOCAL_API_KEY"):
+            raise RuntimeError(
+                "LOCAL_API_KEY is not set; it is required for local "
+                f"'openai:*' models served from LOCAL_BASE_URL ({LOCAL_BASE_URL})."
+            )
+        # ChatOpenAI resolves its credential from the OPENAI_API_KEY
+        # environment variable when it is not passed explicitly.
+        os.environ.setdefault("OPENAI_API_KEY", os.environ["LOCAL_API_KEY"])
+        # Local hybrid models think by default, which dominates latency.
+        # oMLX honors a top-level reasoning_effort; "none" disables
+        # thinking (verified: reasoning_tokens 145 -> 0 on the splash-
+        # served Qwen4). Override the level with LOCAL_REASONING_EFFORT
+        # (e.g. "high").
+        # Qwen's recommended sampling settings go on every local call:
+        # temperature/top_p/presence_penalty are native ChatOpenAI
+        # fields; top_k/min_p/repetition_penalty are oMLX extensions
+        # (all six verified in oMLX's request schema and accepted on
+        # the wire).
+        effort = os.getenv("LOCAL_REASONING_EFFORT", "none")
+        # Non-OpenAI fields (oMLX extensions + reasoning_effort) must ride
+        # in extra_body: model_kwargs merges into the payload at the top
+        # level, and the openai SDK's typed create() signature rejects
+        # unknown kwargs (TypeError: unexpected keyword argument 'top_k').
+        extra_body = {
+            "top_k": LOCAL_SAMPLING["top_k"],
+            "min_p": LOCAL_SAMPLING["min_p"],
+            "repetition_penalty": LOCAL_SAMPLING["repetition_penalty"],
+        }
+        if effort:
+            extra_body["reasoning_effort"] = effort
+        return ChatOpenAI(
+            model=model_name.removeprefix("openai:"),
+            base_url=os.getenv("LOCAL_BASE_URL", LOCAL_BASE_URL),
+            temperature=(
+                LOCAL_SAMPLING["temperature"] if temperature is None else temperature
+            ),
+            top_p=LOCAL_SAMPLING["top_p"],
+            presence_penalty=LOCAL_SAMPLING["presence_penalty"],
+            extra_body=extra_body,
+        )
+    return ChatGoogleGenerativeAI(model=model_name.removeprefix("google_genai:"))
+
+
 JUDGE_RUNS = 1
 JUDGE_RECHECK_MARGIN = 0.5  # re-judge once only when this close to the threshold
 PASS_THRESHOLD = 3.5
@@ -145,6 +224,16 @@ Source context:
 
 Improved answer:
 """
+
+# Prepended to the user message when the agent answered without any tool
+# calls: forces one grounded retry instead of accepting a memory-only draft
+# (observed fabricating references) that the correction loop cannot ground.
+_RETRIEVAL_REQUIREMENT = (
+    "[Requirement: you must call at least one retrieval tool "
+    "(search_arxiv or search_library) before answering — every claim must "
+    "be grounded in retrieved papers. A previous attempt at this query "
+    "answered from memory without sources.]\n\n"
+)
 
 INLINE_CITATION_RE = re.compile(r"\[\d+\]")
 COMMA_CITATION_RE = re.compile(r"\[\s*(\d+(?:\s*,\s*\d+)+)\s*\]")
@@ -674,9 +763,9 @@ def judge_response(
     Missing inline citations or a References section are enforced in code:
     the judge alone tends to score that metric vacuously as 5/5.
     """
-    judge = ChatGoogleGenerativeAI(
-        model=model_name.removeprefix("google_genai:")
-    )
+    # Deterministic judge (project decision): temp=0. Short structured
+    # judge output does not exhibit the greedy agent-loop degeneration.
+    judge = _build_chat_model(model_name, temperature=0.0)
     all_context = ""
     if prior_context:
         all_context += f"Prior conversation context:\n{prior_context[:12_000]}\n\n---\n\n"
@@ -775,9 +864,7 @@ def revise_answer(
     The critique and the original tool results are enough to fix most issues;
     re-running the whole tool-using agent would cost several extra LLM calls.
     """
-    model = ChatGoogleGenerativeAI(
-        model=model_name.removeprefix("google_genai:")
-    )
+    model = _build_chat_model(model_name)
     prompt = REWRITE_PROMPT.format(
         query=query,
         answer=answer,
@@ -826,6 +913,10 @@ def create_research_agent(
             arxiv=arxiv or ArxivClient(),
             library=library or PaperVectorStore(),
         )
+    # Local 'openai:*' specs resolve to a ChatOpenAI instance; google specs
+    # keep their string form (LangChain resolves them via init_chat_model).
+    if isinstance(model, str) and model.startswith("openai:"):
+        model = _build_chat_model(model)
     agent = create_agent(
         model=model,
         tools=build_tools(tools),
@@ -870,6 +961,39 @@ def _collect_prior_context(history: list[dict] | None) -> str:
     return "\n\n".join(parts)
 
 
+def _postprocess_agent_run(result: dict) -> tuple[list, str, str, list[str]]:
+    """Extract (messages, answer, context, tool_calls) from an agent run.
+
+    Applies the deterministic citation repairs and the tool-budget note so
+    every run (the first attempt and any retrieval-enforcement retry) gets
+    identical treatment.
+    """
+    messages = list(result["messages"])
+    answer = message_text(messages[-1])
+    # Auto-fix comma-style citations before the judge ever sees them.
+    # The judge prompt asks for [1] style; [1, 2] is a trivially correctable
+    # structural issue that wastes a full rewrite round if left unfixed.
+    answer = fix_comma_citations(answer)
+    # Same treatment for numbering: models leak search-tool result numbers
+    # ([7]) into markers and the LLM rewriter cannot be trusted to renumber,
+    # so repair consecutiveness deterministically before scoring.
+    answer = renumber_citations(answer)
+    context = collect_context(result)
+    tool_calls = [
+        f"{getattr(m, 'name', 'tool')}: {str(getattr(m, 'content', ''))}"
+        for m in messages
+        if getattr(m, "type", "") == "tool"
+    ]
+    # Hard clamp: warn the user when the agent burned through its budget.
+    tool_count = len(tool_calls)
+    if tool_count >= MAX_DETAIL_TOOL_CALLS:
+        answer += (
+            f"\n\n[Note: the research agent used {tool_count} tool calls, "
+            "exceeding the detail budget. Some sources may not have been retrieved.]"
+        )
+    return messages, answer, context, tool_calls
+
+
 def answer_query(
     agent,
     query: str,
@@ -898,6 +1022,10 @@ def answer_query(
             "against the prior conversation.]\n\n" + query
         )
 
+    # Fresh tool-call budget for this run (the guard state is module-level,
+    # so agent reuse across queries in the UI cannot leak it).
+    reset_tool_budget()
+
     _stage(on_stage, "Searching papers…")
     t0 = time.perf_counter()
     result = _with_retries(
@@ -907,36 +1035,32 @@ def answer_query(
     )
     agent_elapsed = time.perf_counter() - t0
 
-    messages = list(result["messages"])
-    answer = message_text(messages[-1])
-
-    # Auto-fix comma-style citations before the judge ever sees them.
-    # The judge prompt asks for [1] style; [1, 2] is a trivially correctable
-    # structural issue that wastes a full rewrite round if left unfixed.
-    answer = fix_comma_citations(answer)
-    # Same treatment for numbering: models leak search-tool result numbers
-    # ([7]) into markers and the LLM rewriter cannot be trusted to renumber,
-    # so repair consecutiveness deterministically before scoring.
-    answer = renumber_citations(answer)
-
-    context = collect_context(result)
-    tool_calls = [
-        f"{getattr(m, 'name', 'tool')}: {str(getattr(m, 'content', ''))}"
-        for m in messages
-        if getattr(m, "type", "") == "tool"
-    ]
-
-    # Hard clamp: warn the user when the agent burned through its budget.
-    tool_count = len(tool_calls)
-    if tool_count >= MAX_DETAIL_TOOL_CALLS:
-        answer += (
-            f"\n\n[Note: the research agent used {tool_count} tool calls, "
-            "exceeding the detail budget. Some sources may not have been retrieved.]"
-        )
+    messages, answer, context, tool_calls = _postprocess_agent_run(result)
 
     corrections = 0
     if prior_context is None:
         prior_context = _collect_prior_context(history)
+
+    # Retrieval enforcement: a zero-tool answer is ungrounded — observed
+    # fabricating references — and leaves the correction loop with no
+    # evidence to rewrite from. Retry once with an explicit requirement,
+    # from a fresh run (no anchoring on the ungrounded draft). Follow-ups
+    # are exempt: they legitimately resolve against prior-turn context.
+    if not tool_calls and not prior_context.strip():
+        _stage(on_stage, "No sources retrieved — retrying with a retrieval requirement…")
+        t0 = time.perf_counter()
+        result = _with_retries(
+            agent.invoke,
+            {
+                "messages": [
+                    *(history or []),
+                    {"role": "user", "content": _RETRIEVAL_REQUIREMENT + user_content},
+                ]
+            },
+            config={"recursion_limit": AGENT_RECURSION_LIMIT},
+        )
+        agent_elapsed += time.perf_counter() - t0
+        messages, answer, context, tool_calls = _postprocess_agent_run(result)
 
     timing: dict[str, float] = {"agent": agent_elapsed}
 
@@ -964,6 +1088,12 @@ def answer_query(
             if scores.passed:
                 break
 
+        if not context.strip() and not prior_context.strip():
+            # No retrieved material to rewrite from: an LLM rewrite would
+            # either refuse into meta-commentary or invent sources. Keep
+            # the draft; the judge's scores remain the honest signal.
+            _stage(on_stage, "No source context — keeping the draft answer…")
+            break
         corrections += 1
         _stage(on_stage, "Rewriting answer from the judge's critique…")
         t0 = time.perf_counter()

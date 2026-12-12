@@ -38,6 +38,21 @@ _NUMBERED_HEADING = re.compile(
 )
 
 
+def _sanitize(text: str) -> str:
+    """Replace lone surrogates with U+FFFD.
+
+    pypdf can emit lone surrogate code points (U+D800-U+DFFF) when a PDF's
+    font encodings are broken (it fails to recombine surrogate pairs). Such
+    code points are `str` in Python but cannot be UTF-8 encoded, so
+    downstream tokenizers (sentence-transformers' Rust tokenizer) reject
+    them with "TextEncodeInput must be ...". Sanitize at extraction time so
+    every consumer (Chroma documents, BM25, embedders) sees clean text.
+    """
+    return "".join(
+        c if not 0xD800 <= ord(c) <= 0xDFFF else "\ufffd" for c in text
+    )
+
+
 def extract_text(pdf_path: str | Path) -> str:
     """Return the concatenated text of all pages in a PDF file."""
     path = Path(pdf_path)
@@ -46,10 +61,16 @@ def extract_text(pdf_path: str | Path) -> str:
     reader = PdfReader(str(path))
     pages = []
     for page in reader.pages:
-        text = page.extract_text() or ""
+        try:
+            text = page.extract_text() or ""
+        except Exception:
+            # Degrade gracefully: one pathological page (pypdf token limits,
+            # broken content streams) must not kill the whole paper; callers
+            # fall back to the abstract for garbled or empty extractions.
+            continue
         if text.strip():
             pages.append(text)
-    return "\n\n".join(pages)
+    return _sanitize("\n\n".join(pages))
 
 
 def _is_heading(line: str) -> bool:

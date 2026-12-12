@@ -7,6 +7,7 @@ lookup) and returns plain text so the language model can read it directly.
 
 from __future__ import annotations
 
+import functools
 import os
 import re
 import time
@@ -70,6 +71,43 @@ def _format_paper(paper: ArxivPaper, index: int) -> str:
         f"   Abstract: {paper.abstract}\n"
         f"   PDF: {paper.pdf_url}"
     )
+
+
+# Per-run tool-call budget guard. Live runs observed stochastic tool-call
+# loops (at temp>0) that burned the full 30-step recursion limit; this is a
+# shape-agnostic backstop: past the limit, tools return a stop message
+# instead of executing, so the agent converges on a final answer. The
+# counter is module-level and reset by answer_query at the start of every
+# run (the single entry point for CLI, UI, and tests), so agent reuse
+# across queries cannot leak it. Not lock-protected: langgraph may run
+# tools in parallel threads, and a rare undercount only delays the guard.
+_TOOL_BUDGET = {"count": 0, "limit": 12}
+
+
+def reset_tool_budget() -> None:
+    """Reset the per-run tool-call counter (called by answer_query)."""
+    _TOOL_BUDGET["count"] = 0
+
+
+def _budget_guarded(fn, name: str):
+    """Wrap a tool callable so calls past the per-run budget return a stop
+    message instead of executing. functools.wraps keeps name, docstring,
+    and signature intact, so LangChain's tool-schema inference is unchanged.
+    """
+
+    @functools.wraps(fn)
+    def wrapped(*args, **kwargs):
+        if _TOOL_BUDGET["count"] >= _TOOL_BUDGET["limit"]:
+            return (
+                f"STOP: the tool budget for this run is exhausted "
+                f"({_TOOL_BUDGET['limit']} tool calls). Do not call any more "
+                "tools — write your final answer now using the sources you "
+                "already retrieved."
+            )
+        _TOOL_BUDGET["count"] += 1
+        return fn(*args, **kwargs)
+
+    return wrapped
 
 
 def build_tools(tools: ResearchTools) -> list:
@@ -387,10 +425,10 @@ def build_tools(tools: ResearchTools) -> list:
         return "\n".join(lines)
 
     return [
-        search_arxiv,
-        get_paper,
-        index_paper,
-        search_library,
-        lookup_citations,
-        find_influential_papers,
+        _budget_guarded(search_arxiv, "search_arxiv"),
+        _budget_guarded(get_paper, "get_paper"),
+        _budget_guarded(index_paper, "index_paper"),
+        _budget_guarded(search_library, "search_library"),
+        _budget_guarded(lookup_citations, "lookup_citations"),
+        _budget_guarded(find_influential_papers, "find_influential_papers"),
     ]

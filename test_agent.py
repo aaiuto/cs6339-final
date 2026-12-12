@@ -22,6 +22,7 @@ from agent import (
     MIN_METRIC_SCORE,
     UNGROUNDED_REFERENCE_CAP,
     JudgeScores,
+    _build_chat_model,
     _parse_judge_json,
     _parse_judge_with_retry,
     answer_query,
@@ -34,7 +35,7 @@ from agent import (
     revise_answer,
 )
 from arxiv_api import ArxivClient, ArxivPaper, SearchStats, normalize_arxiv_id
-from pdf_extract import chunk_text, extract_text
+from pdf_extract import _sanitize, chunk_text, extract_text
 from tools import RECENT_YEARS_WINDOW, ResearchTools, build_tools
 from vector_store import RetrievedChunk, PaperVectorStore, format_chunks, tokenize
 
@@ -165,6 +166,21 @@ def test_chunk_text_empty_input():
 def test_extract_text_missing_file(tmp_path):
     with pytest.raises(FileNotFoundError):
         extract_text(tmp_path / "nope.pdf")
+
+
+def test_sanitize_replaces_lone_surrogates():
+    # pypdf can emit lone surrogates from broken font encodings: they are
+    # `str` but not UTF-8 encodable, and sentence-transformers' tokenizer
+    # rejects them with TextEncodeInput. _sanitize replaces them at the
+    # extraction boundary. (Adjacent \udXXX escapes that form a valid pair
+    # would collapse to one astral char, so use unpaired surrogates here.)
+    dirty = "a \ud835 b \udfff c"
+    clean = _sanitize(dirty)
+    assert not any(0xD800 <= ord(c) <= 0xDFFF for c in clean)
+    assert clean.encode("utf-8")  # raises UnicodeEncodeError while dirty
+    assert clean.count("\ufffd") == 2
+    # Clean text passes through untouched.
+    assert _sanitize("plain text 123") == "plain text 123"
 
 
 # ---------------------------------------------------------------------------
@@ -341,6 +357,36 @@ def test_build_tools_returns_six_callable_tools(tmp_path):
     ]
     for tool in tools:
         assert tool.__doc__, f"{tool.__name__} needs a docstring for the LLM"
+
+
+def test_tool_budget_guard_stops_calls_past_limit():
+    import inspect
+
+    import tools as tools_module
+
+    tools_module.reset_tool_budget()
+    ran = []
+
+    def dummy_tool(query: str, max_results: int = 10) -> str:
+        """Search papers."""
+        ran.append((query, max_results))
+        return f"ran:{query}"
+
+    guarded = tools_module._budget_guarded(dummy_tool, "dummy_tool")
+    # functools.wraps keeps name/doc/signature, so LangChain's tool-schema
+    # inference sees exactly the original tool.
+    assert guarded.__name__ == "dummy_tool"
+    assert guarded.__doc__ == "Search papers."
+    assert inspect.signature(guarded) == inspect.signature(dummy_tool)
+
+    limit = tools_module._TOOL_BUDGET["limit"]
+    results = [guarded("q") for _ in range(limit + 2)]
+    assert results[:limit] == ["ran:q"] * limit  # the first calls execute
+    assert all("STOP" in r for r in results[limit:])  # the rest get the stop
+    assert len(ran) == limit
+
+    tools_module.reset_tool_budget()
+    assert guarded("q2") == "ran:q2"  # reset restarts the budget
 
 
 def test_search_library_tool_offline(tmp_path):
@@ -726,7 +772,12 @@ class FakeResponse:
 
 
 def _patch_fake_chat(monkeypatch, payloads):
-    """Replace the judge/rewrite chat model with a scripted fake."""
+    """Replace the judge/rewrite chat model with a scripted fake.
+
+    Patches the model factory — the seam every judge/rewrite call site uses —
+    so the fake is installed regardless of AGENT_MODEL/JUDGE_MODEL env or
+    .env overrides: offline tests must never reach a real endpoint.
+    """
     calls = {"init": [], "prompts": []}
     responses = iter(payloads)
 
@@ -738,8 +789,72 @@ def _patch_fake_chat(monkeypatch, payloads):
             calls["prompts"].append(prompt)
             return FakeResponse(next(responses))
 
-    monkeypatch.setattr("agent.ChatGoogleGenerativeAI", FakeChat)
+    monkeypatch.setattr(
+        "agent._build_chat_model",
+        lambda model_name, **kwargs: FakeChat(model=model_name),
+    )
     return calls
+
+
+# ------------------------------------------------------------------ model factory
+
+def test_build_chat_model_google_spec_strips_prefix(monkeypatch):
+    init = []
+
+    class Recorder:
+        def __init__(self, model, temperature=None):
+            init.append((model, temperature))
+
+    monkeypatch.setattr("agent.ChatGoogleGenerativeAI", Recorder)
+    _build_chat_model("google_genai:gemini-test")
+    # Provider prefix stripped; temperature intentionally unset (the model
+    # uses fixed sampling defaults).
+    assert init == [("gemini-test", None)]
+
+
+def test_build_chat_model_local_requires_api_key(monkeypatch):
+    monkeypatch.delenv("LOCAL_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="LOCAL_API_KEY"):
+        _build_chat_model("openai:some-model")
+
+
+def test_build_chat_model_local_passes_sampling_and_reasoning_params(monkeypatch):
+    import langchain_openai
+
+    monkeypatch.setenv("LOCAL_API_KEY", "test-key")
+    # Pre-set so the factory's setdefault is a no-op (keeps the test process
+    # env clean — monkeypatch restores it after the test).
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("LOCAL_BASE_URL", "http://localhost:9/v1")
+    monkeypatch.setenv("LOCAL_REASONING_EFFORT", "none")
+    captured = {}
+
+    class FakeOpenAI:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr(langchain_openai, "ChatOpenAI", FakeOpenAI)
+    _build_chat_model("openai:some-model")
+    assert captured["model"] == "some-model"
+    assert captured["base_url"] == "http://localhost:9/v1"
+    # Qwen's recommended settings; 0.7 is the agent/tool-use temperature.
+    # (Pipeline-wide temp=0 degenerated greedy agent trajectories.)
+    assert captured["temperature"] == 0.7
+    assert captured["top_p"] == 0.80
+    assert captured["presence_penalty"] == 1.5
+    # oMLX extensions + reasoning_effort ride in extra_body: model_kwargs
+    # would hit the openai SDK's typed create() signature and TypeError.
+    assert captured["extra_body"] == {
+        "top_k": 20,
+        "min_p": 0.0,
+        "repetition_penalty": 1.0,
+        "reasoning_effort": "none",
+    }
+    assert "model_kwargs" not in captured
+    # The judge overrides the sampling temperature for determinism.
+    captured.clear()
+    _build_chat_model("openai:some-model", temperature=0.0)
+    assert captured["temperature"] == 0.0
 
 
 def _cited_answer() -> str:
@@ -950,12 +1065,20 @@ def test_answer_query_caps_agent_and_uses_cheap_correction(monkeypatch):
         def invoke(self, payload, config=None):
             calls.append(("agent", config))
 
+            # A tool message keeps retrieval non-empty: zero-tool runs now
+            # trigger the enforcement retry, and empty context skips the
+            # rewrite — this test covers the rewrite path, so it needs one.
+            class ToolMessage:
+                type = "tool"
+                name = "search_arxiv"
+                content = "[1] Some paper. Retrieved results."
+
             class AiMessage:
                 content = "first answer [1]"
                 content_blocks = []
                 type = "ai"
 
-            return {"messages": [AiMessage()]}
+            return {"messages": [ToolMessage(), AiMessage()]}
 
     def fake_judge(query, answer, context, model_name=None, runs=None, prior_context=""):
         calls.append(("judge", runs))
@@ -978,7 +1101,135 @@ def test_answer_query_caps_agent_and_uses_cheap_correction(monkeypatch):
     assert result.answer == "better answer [1]"
     assert "total" in result.timing  # regression: badge used to show "0.0s total"
     assert result.corrections == 1
-    assert result.tool_calls == []
+    assert len(result.tool_calls) == 1  # the tool message keeps retrieval alive
+
+
+def test_answer_query_retries_zero_tool_answer_with_requirement(monkeypatch):
+    """A zero-tool answer is ungrounded: answer_query retries once with an
+    explicit retrieval requirement instead of accepting it."""
+    payloads = []
+
+    class FakeAgent:
+        def invoke(self, payload, config=None):
+            payloads.append(payload)
+
+            class ToolMessage:
+                type = "tool"
+                name = "search_arxiv"
+                content = "[1] Grounding paper."
+
+            class AiMessage:
+                content = "grounded answer [1]"
+                content_blocks = []
+                type = "ai"
+
+            if len(payloads) == 1:
+                class DraftAi:
+                    content = "memory-only draft with fabricated references [1][2][3]"
+                    content_blocks = []
+                    type = "ai"
+
+                return {"messages": [DraftAi()]}
+            return {"messages": [ToolMessage(), AiMessage()]}
+
+    def fake_judge(query, answer, context, model_name=None, runs=None, prior_context=""):
+        return JudgeScores(correctness=5, faithfulness=5, relevance=5,
+                           citation_accuracy=5, critique="solid")
+
+    monkeypatch.setattr("agent.judge_response", fake_judge)
+
+    result = answer_query(FakeAgent(), "q")
+
+    assert len(payloads) == 2  # retried exactly once
+    retry_content = payloads[1]["messages"][-1]["content"]
+    assert retry_content.startswith(
+        "[Requirement: you must call at least one retrieval tool"
+    )
+    assert result.answer == "grounded answer [1]"
+    assert len(result.tool_calls) == 1
+
+
+def test_answer_query_follow_up_is_exempt_from_retrieval_retry(monkeypatch):
+    """Follow-ups resolve against prior-turn context: no enforcement retry,
+    and the correction loop may still rewrite (prior context is evidence)."""
+    payloads = []
+
+    class FakeAgent:
+        def invoke(self, payload, config=None):
+            payloads.append(payload)
+
+            class AiMessage:
+                content = "follow-up answer [1]"
+                content_blocks = []
+                type = "ai"
+
+            return {"messages": [AiMessage()]}
+
+    judge_calls = []
+
+    def fake_judge(query, answer, context, model_name=None, runs=None, prior_context=""):
+        judge_calls.append(prior_context)
+        if len(judge_calls) == 1:
+            return JudgeScores(correctness=2, faithfulness=2, relevance=2,
+                               citation_accuracy=2, critique="add citations")
+        return JudgeScores(correctness=5, faithfulness=5, relevance=5,
+                           citation_accuracy=5, critique="solid")
+
+    def fake_revise(query, answer, scores, context, model_name=None):
+        return "rewritten follow-up answer [1]"
+
+    monkeypatch.setattr("agent.judge_response", fake_judge)
+    monkeypatch.setattr("agent.revise_answer", fake_revise)
+
+    result = answer_query(
+        FakeAgent(),
+        "q",
+        history=[{"role": "user", "content": "prev"},
+                 {"role": "assistant", "content": "prev answer [1]"}],
+        prior_context="[1] Prior-turn source.",
+    )
+
+    assert len(payloads) == 1  # exempt: no retry
+    assert result.corrections == 1  # rewrite allowed (prior context is evidence)
+    assert result.answer == "rewritten follow-up answer [1]"
+
+
+def test_answer_query_keeps_draft_when_nothing_to_rewrite_from(monkeypatch):
+    """If even the retry retrieves nothing, the rewrite is skipped: an LLM
+    rewrite with empty context refuses into meta-commentary. The draft
+    stands and the judge's scores remain the honest signal."""
+    payloads = []
+
+    class FakeAgent:
+        def invoke(self, payload, config=None):
+            payloads.append(payload)
+
+            class AiMessage:
+                content = "draft answer [1]"
+                content_blocks = []
+                type = "ai"
+
+            return {"messages": [AiMessage()]}
+
+    revise_calls = []
+
+    def fake_judge(query, answer, context, model_name=None, runs=None, prior_context=""):
+        return JudgeScores(correctness=2, faithfulness=2, relevance=2,
+                           citation_accuracy=1, critique="ungrounded citations")
+
+    def fake_revise(query, answer, scores, context, model_name=None):
+        revise_calls.append(context)
+        return "I'm unable to provide a revised answer..."
+
+    monkeypatch.setattr("agent.judge_response", fake_judge)
+    monkeypatch.setattr("agent.revise_answer", fake_revise)
+
+    result = answer_query(FakeAgent(), "q")
+
+    assert len(payloads) == 2  # enforcement retried once
+    assert revise_calls == []  # but the rewrite was skipped (no context)
+    assert result.corrections == 0
+    assert result.answer == "draft answer [1]"
 
 
 @pytest.mark.live
